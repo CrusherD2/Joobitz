@@ -756,8 +756,11 @@ def _read_material(r: _Reader, off: int) -> Material:
     param_data_off = r.u64(base + 88)
     ud_arr, ud_dic = r.u64(base + 96), r.u64(base + 104)
 
-    flags_off = off + 4 if r.major >= 9 else base + 128
-    visible = (r.u32(flags_off) & 1) != 0
+    if r.major >= 9:
+        visible = (r.u32(off + 4) & 1) != 0
+    else:
+        # Joobitz 0.1.0 left the parameter count and flags at zero, so only trust them together.
+        visible = (r.u32(base + 144) & 1) != 0 or r.u16(base + 154) == 0
 
     # RenderInfos
     render_infos = []
@@ -783,18 +786,22 @@ def _read_material(r: _Reader, off: int) -> Material:
         wrap_u = WRAP_NAMES.get(r.u8(so), "Repeat")
         wrap_v = WRAP_NAMES.get(r.u8(so + 1), "Repeat")
         wrap_w = WRAP_NAMES.get(r.u8(so + 2), "Repeat")
-        shrink = r.u16(so + 22)
+        legacy = r.u8(so + 5) == 0  # files saved by Joobitz 0.1.0 had these fields misplaced
+        filt = 0x2A if legacy else r.u16(so + 6)
         samplers.append({
             "name": sname,
             "wrap_u": wrap_u,
             "wrap_v": wrap_v,
             "wrap_w": wrap_w,
-            "filter_linear": ((shrink >> 2) & 3) != 1,
-            "mip_linear": (shrink & 3) != 1,
-            "lod_bias": r.f32(so + 12),
-            "min_lod": r.f32(so + 16),
-            "max_lod": r.f32(so + 8),
-            "max_anisotropy": r.u8(so + 6),
+            "filter_linear": ((filt >> 2) & 3) != 1,
+            "mip_linear": (filt & 3) == 2,
+            "filter_bits": filt,
+            "compare": r.u8(so + 3),
+            "border": r.u8(so + 4),
+            "min_lod": 0.0 if legacy else r.f32(so + 8),
+            "max_lod": 13.0 if legacy else r.f32(so + 12),
+            "lod_bias": 0.0 if legacy else r.f32(so + 16),
+            "max_anisotropy": 1 if legacy else r.u8(so + 5),
         })
 
     # ShaderAssign
@@ -839,8 +846,24 @@ def _read_material(r: _Reader, off: int) -> Material:
         shader_assign=shader_assign,
         params=params,
         render_infos=render_infos,
-        user_data=[],
+        user_data=_read_user_data(r, ud_arr, r.dict_keys(ud_dic)),
     )
+
+
+_UD_SIZE = {0: 4, 1: 4, 2: 8, 3: 8, 4: 1}
+
+
+def _read_user_data(r: _Reader, arr: int, names: List[str]) -> List[dict]:
+    out = []
+    for i, nm in enumerate(names if arr else []):
+        uo = arr + i * 0x40
+        data, cnt, kind = r.u64(uo + 8), r.u32(uo + 16), r.u8(uo + 20)
+        if kind in (2, 3):
+            val = [r.str_ptr(data + k * 8) for k in range(cnt)]
+        else:
+            val = list(r.data[data : data + cnt * _UD_SIZE.get(kind, 1)])
+        out.append({"name": nm, "kind": kind, "count": cnt, "value": val})
+    return out
 
 
 def _read_param_val(r: _Reader, ptype: int, psize: int, vp: int) -> dict:
@@ -1028,7 +1051,9 @@ def _read_skeletal_anim(r: _Reader, off: int) -> SkeletalAnim:
                 curves=curves,
             )
         )
-    return SkeletalAnim(name=name, frame_count=max(0, frame_cnt), looping=looping, rotation_mode=rot_mode, bones=bones)
+    scale_mode = ("None", "Standard", "Maya", "Softimage")[(flags >> 8) & 3]
+    return SkeletalAnim(name=name, frame_count=max(0, frame_cnt), looping=looping, rotation_mode=rot_mode,
+                        scale_mode=scale_mode, bones=bones)
 
 
 def _read_material_anim(r: _Reader, off: int) -> MaterialAnim:
@@ -1036,20 +1061,30 @@ def _read_material_anim(r: _Reader, off: int) -> MaterialAnim:
         raise ValueError(f"Expected FMAA at {off:#x}")
     name = r.str_ptr(off + 0x10)
     mat_arr = r.u64(off + 0x30)
-    tex_names_arr = r.u64(off + 0x38)
+    tex_names_arr = r.u64(off + 0x40)
+    if tex_names_arr and r.u64(tex_names_arr) == 0xFFFFFFFFFFFFFFFF:
+        tex_names_arr = r.u64(off + 0x38)  # saved by Joobitz 0.1.0
     flags = r.u32(off + 0x60)
-    mat_cnt = r.u16(off + 0x64)
-    frame_cnt = r.u32(off + 0x68)
-    tex_cnt = r.u16(off + 0x76)
-    tex_names = [r.str_ptr(tex_names_arr + i * 8) for i in range(tex_cnt)] if tex_names_arr else []
+    tex_names = [r.str_ptr(tex_names_arr + i * 8) for i in range(r.u16(off + 0x76))] if tex_names_arr else []
     kind = "Visibility" if name.endswith("_fvm") else ("TexturePattern" if tex_names else "ShaderParam")
     entries = []
-    if mat_arr:
-        for i in range(mat_cnt):
-            mo = mat_arr + i * 0x40
-            mname = r.str_ptr(mo)
-            entries.append({"material_name": mname, "visibility_base": True, "visibility_curve": None})
-    return MaterialAnim(name=name, frame_count=frame_cnt, looping=(flags & 4) != 0, kind=kind, texture_names=tex_names, entries=entries)
+    for i in range(r.u16(off + 0x64) if mat_arr else 0):
+        mo = mat_arr + i * 0x40
+        params, patterns, curve_arr, consts = (r.u64(mo + k) for k in (0x08, 0x10, 0x18, 0x20))
+        idx = struct.unpack_from("<9H", r.data, mo + 0x28)
+        n_param, n_tp, n_const, n_curve = idx[5:9]
+        entries.append({
+            "material_name": r.str_ptr(mo),
+            "indices": list(idx[:5]),
+            "params": [(r.str_ptr(params + k * 0x18), bytes(r.data[params + k * 0x18 + 8 : params + k * 0x18 + 0x18]))
+                       for k in range(n_param)],
+            "patterns": [(r.str_ptr(patterns + k * 0x10), bytes(r.data[patterns + k * 0x10 + 8 : patterns + k * 0x10 + 0x10]))
+                         for k in range(n_tp)],
+            "curves": [_read_anim_curve(r, curve_arr + k * 0x30) for k in range(n_curve)],
+            "constants": [(r.u32(consts + k * 8), r.u32(consts + k * 8 + 4)) for k in range(n_const)],
+        })
+    return MaterialAnim(name=name, frame_count=r.u32(off + 0x68), looping=(flags & 4) != 0, kind=kind,
+                        texture_names=tex_names, entries=entries)
 
 
 def _read_bone_vis_anim(r: _Reader, off: int) -> BoneVisAnim:
@@ -1177,6 +1212,7 @@ def _write_curve(b: _Builder, c: AnimCurve, at: int) -> None:
 
 def write_bfres(file: BfresFile) -> bytes:
     b = _Builder()
+    b.intern("")  # the string table always starts with the empty string
 
     # ---- Pack GPU Index & Vertex Buffers ----
     index_pool = bytearray()
@@ -1210,7 +1246,7 @@ def write_bfres(file: BfresFile) -> bytes:
                 pmin, pmax = p3.min(axis=0), p3.max(axis=0)
                 ctr = ((pmin + pmax) * 0.5).tolist()
                 ext = ((pmax - pmin) * 0.5).tolist()
-                rad = float(np.linalg.norm(pmax - pmin) * 0.5)
+                rad = float(np.linalg.norm(ctr) + np.linalg.norm(ext))
             else:
                 ctr, ext, rad = [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 1.0
             m_shps.append((lods_info, ctr, ext, rad))
@@ -1233,7 +1269,7 @@ def write_bfres(file: BfresFile) -> bytes:
                 if s_start > len(vertex_pool):
                     vertex_pool.extend(b"\x00" * (s_start - len(vertex_pool)))
                 bsz = FMT_BYTE_SIZES.get(attr.fmt_raw, 12)
-                stride = align_up(bsz, 4)
+                stride = bsz
                 raw = encode_switch_attribute(attr.fmt_raw, attr.values, stride)
                 sub_sizes.append(len(raw))
                 sub_strides.append(stride)
@@ -1250,11 +1286,12 @@ def write_bfres(file: BfresFile) -> bytes:
     # ---- BFRES v8.1.1 Header (0xD0 bytes) ----
     b.reserve(0xD0)
     b.buf[0:8] = b"FRES    "
-    struct.pack_into("<IHBB", b.buf, 0x08, (8 << 16) | (1 << 8) | 1, 0xFEFF, 12, 0)
+    has_blocks = bool(index_pool or vertex_pool or all_externals)
+    struct.pack_into("<IHBB", b.buf, 0x08, (8 << 16) | (1 << 8) | 1, 0xFEFF, 12 if has_blocks else 3, 0)
     struct.pack_into("<HH", b.buf, 0x14, 0, 0x00D0)
     b.patch_str(0x20, file.name)
-    struct.pack_into("<HHHH", b.buf, 0xBA, len(file.models), len(file.skeletal_anims), len(file.material_anims), len(file.bone_vis_anims))
-    struct.pack_into("<H", b.buf, 0xC6, len(all_externals))
+    struct.pack_into("<HHHH", b.buf, 0xBC, len(file.models), len(file.skeletal_anims), len(file.material_anims), len(file.bone_vis_anims))
+    struct.pack_into("<H", b.buf, 0xC8, len(all_externals))
 
     mem_pool_sites: List[int] = []
     has_gpu = bool(index_pool or vertex_pool)
@@ -1297,9 +1334,10 @@ def write_bfres(file: BfresFile) -> bytes:
                         struct.pack_into("<HH", b.buf, ao + 12, aoff, bidx)
                     if has_gpu:
                         mem_pool_sites.append(base + 16)
+                    # Scratch the game fills in: a 0x48 byte buffer object and a pointer per buffer.
                     b.align(8)
-                    buf_arr = b.reserve(len(s_sizes) * 16)
-                    b.set_sec0(base + 32, buf_arr)
+                    b.set_sec0(base + 24, b.reserve(len(s_sizes) * 0x48))
+                    b.set_sec0(base + 32, b.reserve(len(s_sizes) * 8))
                     b.align(8)
                     sz_arr = b.reserve(len(s_sizes) * 16)
                     b.set_sec0(base + 40, sz_arr)
@@ -1310,7 +1348,7 @@ def write_bfres(file: BfresFile) -> bytes:
                     b.set_sec0(base + 48, st_arr)
                     for si, st in enumerate(s_strides):
                         struct.pack_into("<I", b.buf, st_arr + si * 16, st)
-                    struct.pack_into("<IBBHIB", b.buf, base + 64, pool_rel, len(a_layout), len(s_sizes), vi, vb.vertex_count, vb.skin_count)
+                    struct.pack_into("<IBBHIHH", b.buf, base + 64, pool_rel, len(a_layout), len(s_sizes), vi, vb.vertex_count, vb.skin_count, 8)
 
             # FSHP array (0x70 bytes each)
             if model.shapes:
@@ -1339,7 +1377,7 @@ def write_bfres(file: BfresFile) -> bytes:
                         if has_gpu:
                             mem_pool_sites.append(mmo + 8)
                         b.align(8)
-                        b.set_sec0(mmo + 16, b.reserve(16))
+                        b.set_sec0(mmo + 16, b.reserve(0x48))
                         b.align(8)
                         sz_off = b.reserve(16)
                         struct.pack_into("<I", b.buf, sz_off, blen)
@@ -1353,11 +1391,12 @@ def write_bfres(file: BfresFile) -> bytes:
                         b.set_sec0(base + 24, sl_off)
                     b.align(8)
                     bb_off = b.pos()
-                    b.buf.extend(struct.pack("<6f", *ctr, *ext))
+                    for _ in range(len(lods_info) * 2):  # each LOD's submesh, then its total
+                        b.buf.extend(struct.pack("<6f", *ctr, *ext))
                     b.set_sec0(base + 48, bb_off)
                     b.align(4)
                     rad_off = b.pos()
-                    b.buf.extend(struct.pack("<f", rad))
+                    b.buf.extend(struct.pack("<f", rad) * max(1, len(lods_info)))
                     b.set_sec0(base + 56, rad_off)
                     struct.pack_into(
                         "<I5HBBBB",
@@ -1419,6 +1458,7 @@ def write_bfres(file: BfresFile) -> bytes:
     if has_gpu:
         b.align(8)
         buf_info_pos = b.reserve(0x20)
+        struct.pack_into("<I", b.buf, buf_info_pos, 0x22)
         b.set_sec0(0x90, buf_info_pos)
 
     ext_entry_offs = []
@@ -1435,19 +1475,18 @@ def write_bfres(file: BfresFile) -> bytes:
     # ---- `_STR` String Table ----
     b.align(8)
     str_blk = b.pos()
-    b.set_sec0(0xA8, str_blk)
+    b.set_sec0(0xB0, str_blk + 20)
     b.buf.extend(b"_STR")
-    b.buf.extend(struct.pack("<III", 0, 0, len(b.strings)))
+    b.buf.extend(struct.pack("<IQI", 0, 0, len(b.strings) - 1))  # the empty string is not counted
     str_offs = []
     for s in b.strings:
         b.align(2)
         str_offs.append(b.pos())
         sb = s.encode("utf-8")
         b.buf.extend(struct.pack("<H", len(sb)) + sb + b"\x00")
+    struct.pack_into("<I", b.buf, 0xB8, b.pos() - (str_blk + 20))
     b.align(8)
-    str_sz = b.pos() - str_blk
-    struct.pack_into("<II", b.buf, str_blk + 4, str_sz, str_sz)
-    struct.pack_into("<I", b.buf, 0xB0, str_sz)
+    struct.pack_into("<Q", b.buf, str_blk + 8, b.pos() - str_blk)
     fname_idx = b.intern(file.name)
     struct.pack_into("<I", b.buf, 0x10, str_offs[fname_idx] + 2)
     for site, sidx in b.str_fixups:
@@ -1614,17 +1653,8 @@ def _write_material(b: _Builder, mat: Material, mo: int, mti: int) -> None:
                     b.write_str_ptr(str(v))
                 b.set_sec0(sa_off + po_v, va)
                 b.set_sec0(sa_off + po_d, b.write_dict([str(x[0]) for x in pairs]))
-        struct.pack_into(
-            "<HBBHHH",
-            b.buf,
-            sa_off + 64,
-            0,
-            len(sa.get("attributes", [])),
-            len(sa.get("samplers", [])),
-            len(sa.get("options", [])),
-            0,
-            0,
-        )
+        struct.pack_into("<IBBH", b.buf, sa_off + 64, int(sa.get("revision", 0)), len(sa.get("attributes", [])),
+                         len(sa.get("samplers", [])), len(sa.get("options", [])))
 
     # Texture Refs & Samplers
     if mat.texture_refs:
@@ -1638,7 +1668,7 @@ def _write_material(b: _Builder, mat: Material, mo: int, mti: int) -> None:
 
     if mat.samplers:
         b.align(8)
-        b.set_sec0(base + 48, b.reserve(len(mat.samplers) * 8))
+        b.set_sec0(base + 48, b.reserve(len(mat.samplers) * 0x78))  # scratch the game fills in
         b.align(8)
         sa_arr = b.reserve(len(mat.samplers) * 32)
         b.set_sec0(base + 56, sa_arr)
@@ -1648,10 +1678,14 @@ def _write_material(b: _Builder, mat: Material, mo: int, mti: int) -> None:
             b.buf[so] = WRAP_TO_RAW.get(s.get("wrap_u", "Repeat"), 0)
             b.buf[so + 1] = WRAP_TO_RAW.get(s.get("wrap_v", "Repeat"), 0)
             b.buf[so + 2] = WRAP_TO_RAW.get(s.get("wrap_w", "Repeat"), 0)
-            b.buf[so + 6] = int(s.get("max_anisotropy", 1))
-            struct.pack_into("<fff", b.buf, so + 8, float(s.get("max_lod", 13.0)), float(s.get("lod_bias", 0.0)), float(s.get("min_lod", 0.0)))
-            shrink = (2 if s.get("filter_linear", True) else 1) << 2 | (2 if s.get("mip_linear", True) else 1)
-            struct.pack_into("<H", b.buf, so + 22, shrink)
+            filt = int(s.get("filter_bits", 0x2A))
+            if s.get("mip_linear", True) != ((filt & 3) == 2):
+                filt = (filt & ~3) | (2 if s.get("mip_linear", True) else 1)
+            if s.get("filter_linear", True) != (((filt >> 2) & 3) != 1):
+                filt = (filt & 3) | (0x28 if s.get("filter_linear", True) else 0x14)
+            struct.pack_into("<BBBHfff", b.buf, so + 3, int(s.get("compare", 0)), int(s.get("border", 0)),
+                             max(1, int(s.get("max_anisotropy", 1))), filt, float(s.get("min_lod", 0.0)),
+                             float(s.get("max_lod", 13.0)), float(s.get("lod_bias", 0.0)))
 
     # Shader Params
     param_data_size = 0
@@ -1680,27 +1714,44 @@ def _write_material(b: _Builder, mat: Material, mo: int, mti: int) -> None:
             b.patch_str(po + 8, p["name"])
             ptype = int(p.get("param_type_id", 12))
             struct.pack_into("<BBH", b.buf, po + 16, ptype, sizes[i], offsets[i])
-            struct.pack_into("<HH", b.buf, po + 24, int(p.get("depend_index", i)), int(p.get("depended_index", i)))
+            struct.pack_into("<IHH", b.buf, po + 20, 0xFFFFFFFF, int(p.get("depend_index", i)), int(p.get("depended_index", i)))
         b.align(8)
         pd_off = b.pos()
         b.buf.extend(pblock)
         b.set_sec0(base + 88, pd_off)
 
-    struct.pack_into(
-        "<IHBBHHHHHH",
-        b.buf,
-        base + 128,
-        1 if mat.visible else 0,
-        mti,
-        len(mat.render_infos),
-        len(mat.samplers),
-        len(mat.texture_refs),
-        len(mat.params),
-        len(mat.params),
-        param_data_size,
-        0,
-        0,
-    )
+    if mat.params:
+        b.align(8)
+        b.set_sec0(base + 112, b.reserve(align_up(len(mat.params), 8) // 8))  # volatile flags
+    for at, n in ((128, len(mat.texture_refs)), (136, len(mat.samplers))):  # descriptor slots, unassigned
+        if n:
+            b.align(8)
+            b.set_sec0(base + at, b.pos())
+            b.buf.extend(b"\xff" * (n * 8))
+    if mat.user_data:
+        _write_user_data(b, mat.user_data, base + 96, base + 104)
+
+    struct.pack_into("<IHHBBHHHHH", b.buf, base + 144, 1 if mat.visible else 0, mti, len(mat.render_infos),
+                     len(mat.texture_refs), len(mat.samplers), len(mat.params), 0, param_data_size, 0, len(mat.user_data))
+
+
+def _write_user_data(b: _Builder, items: List[dict], arr_at: int, dic_at: int) -> None:
+    b.align(8)
+    arr = b.reserve(len(items) * 0x40)
+    b.set_sec0(arr_at, arr)
+    b.set_sec0(dic_at, b.write_dict([u["name"] for u in items]))
+    for i, u in enumerate(items):
+        uo = arr + i * 0x40
+        b.patch_str(uo, u["name"])
+        b.align(8)
+        if u["value"]:
+            b.set_sec0(uo + 8, b.pos())
+        if u["kind"] in (2, 3):
+            for t in u["value"]:
+                b.write_str_ptr(t)
+        else:
+            b.buf.extend(bytes(u["value"]))
+        struct.pack_into("<IB", b.buf, uo + 16, u["count"], u["kind"])
 
 
 def _encode_param_val(p: dict) -> bytes:
@@ -1720,6 +1771,30 @@ def _encode_param_val(p: dict) -> bytes:
     return struct.pack("<f", 0.0)
 
 
+SCALE_MODES = {"None": 0, "Standard": 1, "Maya": 2, "Softimage": 3}
+_CURVE_BITS = {0x04: 6, 0x08: 7, 0x0C: 8, 0x20: 9, 0x24: 10, 0x28: 11, 0x2C: 12, 0x10: 13, 0x14: 14, 0x18: 15}
+
+
+def pack_bone_anim_info(buf, bo: int, scale, rotation, translation, targets, ssc: bool, begin_curve: int) -> None:
+    """Fills a BoneAnim's flags and index fields. The game finds base values and curves through
+    these, not by scanning, so zeros here make it read the scale as the translation."""
+    flags = 1 << 23 if ssc else 0
+    for bit, present in ((3, scale), (4, rotation), (5, translation)):
+        if present is not None:
+            flags |= 1 << bit
+    for t in targets:
+        if t in _CURVE_BITS:
+            flags |= 1 << _CURVE_BITS[t]
+    if scale is not None and not flags & 0x1C0 and scale[0] == scale[1] == scale[2]:
+        flags |= 3 << 24 if scale[0] == 1.0 else 1 << 24
+    if rotation is not None and not flags & 0x1E00 and not any(rotation[:3]):
+        flags |= 1 << 26
+    if translation is not None and not flags & 0xE000 and not any(translation[:3]):
+        flags |= 1 << 27
+    begin_t = (3 if scale is not None else 0) + (4 if rotation is not None else 0)
+    struct.pack_into("<IBBBBii", buf, bo + 24, flags, 3, 6, len(targets), begin_t, begin_curve, 0)
+
+
 def _write_skeletal_anim(b: _Builder, anim: SkeletalAnim, so: int) -> None:
     b.buf[so : so + 4] = b"FSKA"
     base = so + 0x10
@@ -1729,24 +1804,26 @@ def _write_skeletal_anim(b: _Builder, anim: SkeletalAnim, so: int) -> None:
     total_curves = sum(len(ba.curves) for ba in anim.bones)
     if anim.bones:
         b.align(8)
+        bind = b.reserve(len(anim.bones) * 2)
+        b.buf[bind:] = b"\xff" * (len(anim.bones) * 2)
+        b.set_sec0(base + 24, bind)
+        b.align(8)
         ba_arr = b.reserve(len(anim.bones) * 0x28)
+        begin_curve = 0
         b.set_sec0(base + 32, ba_arr)
         for i, ba in enumerate(anim.bones):
             bo = ba_arr + i * 0x28
             b.patch_str(bo, ba.name)
-            bflags = 0
-            if ba.segment_scale_compensate:
-                bflags |= 1 << 23
             base_bytes = bytearray()
+            rot = None
             if ba.base_scale is not None:
-                bflags |= 1 << 3
                 base_bytes.extend(struct.pack("<3f", *ba.base_scale[:3]))
             if ba.base_rotation is not None:
-                bflags |= 1 << 4
-                r4 = list(ba.base_rotation) + [0.0] * (4 - len(ba.base_rotation))
-                base_bytes.extend(struct.pack("<4f", *r4[:4]))
+                rot = (list(ba.base_rotation) + [0.0] * 4)[:4]
+                if anim.rotation_mode == "Euler":
+                    rot[3] = 1.0
+                base_bytes.extend(struct.pack("<4f", *rot))
             if ba.base_translation is not None:
-                bflags |= 1 << 5
                 base_bytes.extend(struct.pack("<3f", *ba.base_translation[:3]))
             if base_bytes:
                 b.align(4)
@@ -1759,48 +1836,84 @@ def _write_skeletal_anim(b: _Builder, anim: SkeletalAnim, so: int) -> None:
                 b.set_sec0(bo + 8, c_arr)
                 for ci, c in enumerate(ba.curves):
                     _write_curve(b, c, c_arr + ci * 0x30)
-            struct.pack_into("<IBBBB", b.buf, bo + 24, bflags, 0, 0, len(ba.curves), 0)
+            pack_bone_anim_info(b.buf, bo, ba.base_scale, rot, ba.base_translation,
+                                [c.target_offset for c in ba.curves], ba.segment_scale_compensate, begin_curve)
+            begin_curve += len(ba.curves)
 
-    flags = (4 if anim.looping else 0) | (2 << 8) | ((1 << 12) if anim.rotation_mode == "Euler" else 0)
-    struct.pack_into("<IIIIH", b.buf, base + 56, flags, anim.frame_count, total_curves, 0, len(anim.bones))
+    flags = (4 if anim.looping else 0) | (SCALE_MODES.get(anim.scale_mode, 2) << 8) | ((1 << 12) if anim.rotation_mode == "Euler" else 0)
+    struct.pack_into("<IIIIH", b.buf, base + 56, flags, anim.frame_count, total_curves, total_curves * (anim.frame_count + 8) * 4, len(anim.bones))
 
 
 def _write_material_anim(b: _Builder, anim: MaterialAnim, mo: int) -> None:
     b.buf[mo : mo + 4] = b"FMAA"
     b.patch_str(mo + 0x10, anim.name)
     b.patch_str(mo + 0x18, "")
+    n_curves = n_params = n_patterns = 0
     if anim.entries:
+        b.align(8)
+        bind = b.reserve(len(anim.entries) * 2)
+        b.buf[bind:] = b"\xff" * (len(anim.entries) * 2)
+        b.set_sec0(mo + 0x28, bind)
         b.align(8)
         m_arr = b.reserve(len(anim.entries) * 0x40)
         b.set_sec0(mo + 0x30, m_arr)
         for i, ent in enumerate(anim.entries):
             eo = m_arr + i * 0x40
             b.patch_str(eo, ent["material_name"])
+            curves, consts = ent.get("curves", []), ent.get("constants", [])
+            params, patterns = ent.get("params", []), ent.get("patterns", [])
+            idx = ent.get("indices", [0xFFFF] * 5)
             vc = ent.get("visibility_curve")
-            if vc:
+            if vc is not None:
+                curves, idx = [vc], [0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF]
+            elif "visibility_base" in ent:
+                consts, idx = [(0, int(ent["visibility_base"]))], [0xFFFF, 0xFFFF, 0xFFFF, 0, 0]
+            for field_at, infos in ((0x08, params), (0x10, patterns)):
+                if infos:
+                    b.align(8)
+                    b.set_sec0(eo + field_at, b.pos())
+                    for nm, raw in infos:
+                        b.write_str_ptr(nm)
+                        b.buf.extend(raw)
+            if curves:
                 b.align(8)
-                c_off = b.reserve(0x30)
-                b.set_sec0(eo + 0x18, c_off)
-                _write_curve(b, vc, c_off)
-                struct.pack_into("<HH", b.buf, eo + 0x36, 0, 1)
-            else:
-                struct.pack_into("<H", b.buf, eo + 0x36, 0xFFFF)
-            struct.pack_into("<H", b.buf, eo + 0x38, 0xFFFF)
+                c_arr = b.reserve(len(curves) * 0x30)
+                b.set_sec0(eo + 0x18, c_arr)
+                for k, c in enumerate(curves):
+                    _write_curve(b, c, c_arr + k * 0x30)
+            if consts:
+                b.align(8)
+                b.set_sec0(eo + 0x20, b.pos())
+                for o, v in consts:
+                    b.buf.extend(struct.pack("<II", o, v))
+            struct.pack_into("<9H", b.buf, eo + 0x28, *idx, len(params), len(patterns), len(consts), len(curves))
+            n_curves += len(curves)
+            n_params += len(params)
+            n_patterns += len(patterns)
     if anim.texture_names:
+        n = len(anim.texture_names)
         b.align(8)
-        t_arr = b.pos()
+        b.set_sec0(mo + 0x38, b.reserve(n * 8))  # texture views, filled in by the game
+        b.set_sec0(mo + 0x40, b.pos())
         for t in anim.texture_names:
             b.write_str_ptr(t)
-        b.set_sec0(mo + 0x38, t_arr)
-    flags = 4 if anim.looping else 0
-    struct.pack_into("<IHI", b.buf, mo + 0x60, flags, len(anim.entries), anim.frame_count)
-    struct.pack_into("<H", b.buf, mo + 0x76, len(anim.texture_names))
+        bind = b.reserve(n * 8)
+        b.buf[bind:] = b"\xff" * (n * 8)
+        b.set_sec0(mo + 0x58, bind)
+    baked = max(n_curves * (anim.frame_count + 8) * 4, 32)
+    struct.pack_into("<IHHIIHHHH", b.buf, mo + 0x60, 4 if anim.looping else 0, len(anim.entries), n_curves,
+                     anim.frame_count, baked, n_params, n_patterns, 0, len(anim.texture_names))
 
 
 def _write_bone_vis_anim(b: _Builder, anim: BoneVisAnim, vo: int) -> None:
     b.buf[vo : vo + 4] = b"FBVS"
     b.patch_str(vo + 0x10, anim.name)
     b.patch_str(vo + 0x18, "")
+    if anim.bone_names:
+        b.align(8)
+        bind = b.reserve(len(anim.bone_names) * 2)
+        b.buf[bind:] = b"\xff" * (len(anim.bone_names) * 2)
+        b.set_sec0(vo + 0x28, bind)
     if anim.curves:
         b.align(8)
         c_arr = b.reserve(len(anim.curves) * 0x30)

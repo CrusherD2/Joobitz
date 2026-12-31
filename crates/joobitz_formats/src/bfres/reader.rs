@@ -742,9 +742,9 @@ fn read_material(r: &Reader, off: usize) -> Result<Material> {
     let _ri_cnt = r.u16(p + 2)?;
     let tex_cnt = r.u8(p + 4)? as usize;
     let _samp_cnt = r.u8(p + 5)? as usize;
-    let _param_cnt = r.u16(p + 6)?;
+    let param_cnt = r.u16(p + 6)?;
     let _vol_cnt = r.u16(p + 8)?;
-    let param_data_size = r.u16(p + 10)? as usize;
+    let mut param_data_size = r.u16(p + 10)? as usize;
 
     // Render Infos (24 bytes each: name(8), data(8), count(2), type(1), pad(5))
     let ri_keys = r.dict_keys(ri_dic)?;
@@ -824,24 +824,28 @@ fn read_material(r: &Reader, off: usize) -> Result<Material> {
         let wrap_u = WrapMode::from_switch(r.u8(so)?);
         let wrap_v = WrapMode::from_switch(r.u8(so + 1)?);
         let wrap_w = WrapMode::from_switch(r.u8(so + 2)?);
-        let max_anisotropy = r.u8(so + 6)?;
-        let filter_bits = r.u16(so + 8)?;
-        let mip_linear = (filter_bits & 0x03) == 2;
-        let filter_linear = ((filter_bits >> 2) & 0x03) != 1;
-        let min_lod = r.f32(so + 12)?;
-        let max_lod = r.f32(so + 16)?;
-        let lod_bias = r.f32(so + 20)?;
+        // Files saved by Joobitz 0.1.0 had the rest of the sampler misplaced, so use the defaults.
+        let legacy = r.u8(so + 5)? == 0;
+        let filter_bits = if legacy { 0x2A } else { r.u16(so + 6)? };
+        let (min_lod, max_lod, lod_bias) = if legacy {
+            (0.0, 13.0, 0.0)
+        } else {
+            (r.f32(so + 8)?, r.f32(so + 12)?, r.f32(so + 16)?)
+        };
         samplers.push(Sampler {
             name: sname,
             wrap_u,
             wrap_v,
             wrap_w,
-            filter_linear,
-            mip_linear,
+            filter_linear: ((filter_bits >> 2) & 3) != 1,
+            mip_linear: (filter_bits & 3) == 2,
+            filter_bits,
+            compare: r.u8(so + 3)?,
+            border: r.u8(so + 4)?,
             lod_bias,
             min_lod,
             max_lod,
-            max_anisotropy,
+            max_anisotropy: r.u8(so + 5)?.max(1),
         });
     }
 
@@ -857,6 +861,15 @@ fn read_material(r: &Reader, off: usize) -> Result<Material> {
     // Shader Params (32 bytes each: pad(8), name(8), type(1), size(1), data_offset(2), unk(4), depend_idx(2), depended_idx(2), pad(4))
     let param_keys = r.dict_keys(param_dic)?;
     let mut params = Vec::with_capacity(param_keys.len());
+    // The 0.1.0 Blender add-on left these counts and the visible flag at zero.
+    let legacy_counts = r.major < 9 && param_cnt == 0 && !param_keys.is_empty();
+    if legacy_counts {
+        for i in 0..param_keys.len() {
+            let po = param_arr + i * 32;
+            param_data_size =
+                param_data_size.max(r.u16(po + 18)? as usize + r.u8(po + 17)? as usize);
+        }
+    }
     let pblock = if param_data != 0 && param_data_size > 0 {
         r.data.get(param_data..param_data + param_data_size).unwrap_or(&[])
     } else {
@@ -921,7 +934,7 @@ fn read_material(r: &Reader, off: usize) -> Result<Material> {
 
     Ok(Material {
         name,
-        visible: (flags & 1) != 0,
+        visible: (flags & 1) != 0 || legacy_counts,
         texture_refs,
         samplers,
         shader_assign,
@@ -1181,7 +1194,10 @@ fn read_material_anim(r: &Reader, off: usize) -> Result<MaterialAnim> {
     }
     let name = r.string_at_ptr(off + 0x10)?;
     let mat_arr = r.u64(off + 0x30)? as usize;
-    let tex_names_arr = r.u64(off + 0x38)? as usize;
+    let mut tex_names_arr = r.u64(off + 0x40)? as usize;
+    if tex_names_arr != 0 && r.u64(tex_names_arr)? == u64::MAX {
+        tex_names_arr = r.u64(off + 0x38)? as usize; // saved by Joobitz 0.1.0
+    }
     let flags = r.u32(off + 0x60)?;
     let mat_cnt = r.u16(off + 0x64)? as usize;
     let frame_count = r.u32(off + 0x68)?;
@@ -1272,10 +1288,11 @@ fn read_material_anim(r: &Reader, off: usize) -> Result<MaterialAnim> {
             for pi in 0..param_info_cnt {
                 let po = param_info_arr + pi * 0x18;
                 let pname = r.string_at_ptr(po)?;
-                let begin_const = r.u16(po + 8)?;
+                let begin_curve = r.u16(po + 8)?;
                 let float_c = r.u16(po + 10)? as usize;
                 let int_c = r.u16(po + 12)? as usize;
-                let begin_curve = r.u16(po + 14)?;
+                let begin_const = r.u16(po + 14)?;
+                let const_c = r.u16(po + 16)?;
                 let mut p_curves = Vec::new();
                 if begin_curve != u16::MAX {
                     for j in 0..(float_c + int_c) {
@@ -1285,8 +1302,8 @@ fn read_material_anim(r: &Reader, off: usize) -> Result<MaterialAnim> {
                     }
                 }
                 let mut p_consts = Vec::new();
-                if begin_const != u16::MAX {
-                    if let Some(&(o, v)) = constants.get(begin_const as usize) {
+                if begin_const != u16::MAX && const_c != u16::MAX {
+                    for &(o, v) in constants.iter().skip(begin_const as usize).take(const_c as usize) {
                         p_consts.push((o, f32::from_bits(v)));
                     }
                 }

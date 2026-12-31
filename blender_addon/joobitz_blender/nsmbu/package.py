@@ -1,9 +1,10 @@
 """High-level NSMBU Deluxe package (.Nin_NX_NVN.szs / .sarc / .bfres) loader & saver."""
 
+import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from . import bfres, sarc, yaz0
+from . import anim_patch, bfres, sarc, yaz0
 
 
 class NsmbuPackage:
@@ -75,4 +76,28 @@ class NsmbuPackage:
             stem = p.name.split(".")[0]
             self.sarc_archive = sarc.SarcArchive(entries=[(f"{stem}.bfres", b"")])
             self.bfres_entry_name = f"{stem}.bfres"
-        p.write_bytes(self.to_bytes(compress_szs=use_szs))
+        _write_atomic(p, self.to_bytes(compress_szs=use_szs))
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """A crash or full disk mid-save must not cost the user the original file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def save_animations_into(src: str, dst: str, skeletal=(), material=(), bone_vis=()) -> None:
+    """Copies `src` to `dst` with these animations replaced or added; all else stays untouched."""
+    data = Path(src).read_bytes()
+    raw = yaz0.decompress(data) if yaz0.is_yaz0(data) else data
+    arc = sarc.SarcArchive.from_bytes(raw) if sarc.is_sarc(raw) else None
+    entry = next((n for n, d in arc.entries if d[:4] == b"FRES"), None) if arc else None
+    if arc and entry is None:
+        raise ValueError(f"'{Path(src).name}' contains no BFRES entry")
+    out = anim_patch.patch_animations(arc.get(entry) if arc else raw, skeletal, material, bone_vis)
+    p = Path(dst)
+    if p.suffix.lower() == ".szs":
+        arc = arc or sarc.SarcArchive()
+        arc.set(entry or f"{p.name.split('.')[0]}.bfres", out)
+        out = yaz0.compress(arc.to_bytes())
+    _write_atomic(p, out)

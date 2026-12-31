@@ -1,7 +1,7 @@
+//! Renders a model to a PNG without opening a window.
 use joobitz_formats::NsmbuPackage;
 use joobitz_render::{OrbitCamera, RenderOptions, ShadingMode, ViewportRenderer};
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
@@ -22,44 +22,62 @@ fn block_on<F: Future>(mut fut: F) -> F::Output {
     }
 }
 
-fn render_model_to_png(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    szs_path: &PathBuf,
-    model_idx: usize,
-    out_png: &PathBuf,
-) {
-    let pkg = NsmbuPackage::open_file(szs_path).expect("open szs");
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let w = 640u32;
-    let h = 480u32;
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [model, index, out, rest @ ..] = args.as_slice() else {
+        eprintln!(
+            "usage: render_preview <model.szs> <model index> <out.png> [yaw=0.35] [pitch=0.18] [zoom=1] \
+             [skeleton=1] [axes=1] [anim=file.szs:name:frame]"
+        );
+        return;
+    };
+    let option = |name: &str| rest.iter().find_map(|a| a.strip_prefix(name)?.strip_prefix('='));
+    let number = |name: &str, default: f32| option(name).map_or(default, |v| v.parse().expect("a number"));
+    let index: usize = index.parse().expect("a model index");
+    let pkg = NsmbuPackage::open_file(std::path::Path::new(model)).expect("open model");
+    let anim = option("anim").map(|spec| {
+        let mut parts = spec.rsplitn(3, ':');
+        let frame: f32 = parts.next().unwrap().parse().expect("a frame");
+        let name = parts.next().expect("an animation name").to_string();
+        let file = NsmbuPackage::open_file(std::path::Path::new(parts.next().expect("a file"))).expect("open animation");
+        let anim = file.bfres.skeletal_anims.into_iter().find(|a| a.name == name).expect("no such animation");
+        (anim, frame)
+    });
 
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on(instance.request_adapter(&Default::default())).expect("a graphics adapter");
+    let (device, queue) = block_on(adapter.request_device(&Default::default())).expect("a device");
+    let (device, queue) = (&device, &queue);
+
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (w, h) = (960u32, 640u32);
     let mut renderer = ViewportRenderer::new(device, queue, format);
     renderer.ensure_target(device, w, h, format);
     renderer.upload_textures(device, queue, &pkg.bfres);
-    let (bmin, bmax) = renderer.upload_model_with_head(device, &pkg.bfres, model_idx, true);
-
-    let mut cam = OrbitCamera::default();
-    cam.frame_bounds(bmin, bmax);
-    // 3/4 front-right view so we see face, limbs, and lighting clearly
-    cam.yaw = 0.35;
-    cam.pitch = 0.18;
+    let (min, max) = renderer.upload_model_with_head(device, &pkg.bfres, index, true);
+    let mut camera = OrbitCamera::default();
+    camera.frame_bounds(min, max);
+    camera.yaw = number("yaw", 0.35);
+    camera.pitch = number("pitch", 0.18);
+    camera.distance /= number("zoom", 1.0);
 
     let opts = RenderOptions {
         shading: ShadingMode::WiiUber,
         show_grid: true,
-        show_skeleton: false,
+        show_skeleton: option("skeleton").is_some(),
+        show_bone_axes: option("axes").is_some(),
+        pixels_per_point: 1.0,
         show_wireframe: false,
         attach_head: true,
-        selected_model: model_idx,
+        selected_model: index,
         selected_shape: None,
         selected_bone: None,
-        active_skeletal_anim: None,
+        active_skeletal_anim: anim.as_ref().map(|a| &a.0),
         active_material_anim: None,
         active_bone_vis_anim: None,
-        anim_frame: 0.0,
+        anim_frame: anim.as_ref().map_or(0.0, |a| a.1),
     };
-    renderer.render(device, queue, &cam, Some(&pkg.bfres), &opts);
+    renderer.render(device, queue, &camera, Some(&pkg.bfres), &opts);
 
     // Copy texture to staging buffer
     let padded_row = ((w * 4 + 255) / 256) * 256;
@@ -116,36 +134,5 @@ fn render_model_to_png(
     }
     drop(data);
     staging.unmap();
-    img.save(out_png).expect("save png");
-}
-
-#[test]
-fn render_wario_and_mario_previews() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("Eriiz modpack shit")
-        .join("Slotted Models (MOD)");
-    let wario = root.join("WarioMdl.Nin_NX_NVN.szs");
-    let mario = root.join("MarioSlotMdl.Nin_NX_NVN.szs");
-    if !wario.exists() || !mario.exists() {
-        return;
-    }
-
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
-        Ok(a) => a,
-        Err(_) => return,
-    };
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-
-    let out_dir = PathBuf::from(
-        r"C:\Users\Cesar\.t3\userdata\providers\antigravity\ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\antigravity-acp\brain\0c45eb7c-0991-4f85-b991-9fcdcb8e43fd\scratch",
-    );
-    let _ = std::fs::create_dir_all(&out_dir);
-    render_model_to_png(&device, &queue, &wario, 0, &out_dir.join("preview_wario_body.png"));
-    render_model_to_png(&device, &queue, &wario, 1, &out_dir.join("preview_wario_head.png"));
-    render_model_to_png(&device, &queue, &mario, 0, &out_dir.join("preview_mario_body.png"));
+    img.save(out).expect("save png");
 }

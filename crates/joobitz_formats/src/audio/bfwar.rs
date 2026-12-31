@@ -68,20 +68,21 @@ impl BfwarFile {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        // Waves start at multiples of 0x40 from the start of the archive.
+        let info_len = align_up(12 + 12 * self.waves.len(), 0x20);
+        let base = 0x40 + info_len + 8;
         let mut file_body = Vec::new();
         let mut spans = Vec::with_capacity(self.waves.len());
         for w in &self.waves {
             if w.is_empty() {
                 spans.push((u32::MAX, 0u32));
             } else {
-                let start = align_up(file_body.len(), 0x20);
+                let start = align_up(base + file_body.len(), 0x40) - base;
                 file_body.resize(start, 0);
                 file_body.extend_from_slice(w);
                 spans.push((start as u32, w.len() as u32));
             }
         }
-        let file_body_aligned = align_up(file_body.len(), 0x20);
-        file_body.resize(file_body_aligned, 0);
 
         // INFO section
         let mut info = Vec::new();

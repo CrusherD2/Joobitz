@@ -206,7 +206,7 @@ pub fn write_bfres(file: &BfresFile) -> Result<Vec<u8>> {
             for (ai, attr) in vb.attributes.iter().enumerate() {
                 let s_start = align_up(vertex_pool.len(), 8);
                 vertex_pool.resize(s_start, 0);
-                let stride = align_up(attr.format.byte_size(), 4).max(attr.format.byte_size());
+                let stride = attr.format.byte_size();
                 let vc = vb.vertex_count as usize;
                 let bytes = encode_switch_attribute(&attr.name, attr.format, &attr.values, vc, stride);
                 sub_sizes.push(bytes.len() as u32);
@@ -239,7 +239,8 @@ pub fn write_bfres(file: &BfresFile) -> Result<Vec<u8>> {
     let raw_ver = (8u32 << 16) | (1u32 << 8) | 1u32;
     b.set_u32(0x08, raw_ver);
     b.set_u16(0x0C, 0xFEFF);
-    b.buf[0x0E] = 12; // 4096-byte alignment
+    let has_blocks = !index_pool.is_empty() || !vertex_pool.is_empty() || !all_externals.is_empty();
+    b.buf[0x0E] = if has_blocks { 12 } else { 3 }; // log2 of the file's alignment
     b.buf[0x0F] = 0;
     // 0x10 name_off (u32, patched after _STR)
     b.set_u16(0x14, 0); // flags
@@ -255,13 +256,12 @@ pub fn write_bfres(file: &BfresFile) -> Result<Vec<u8>> {
     // 0x78 fscn_arr, 0x80 fscn_dic
     // 0x88 mem_pool, 0x90 buf_info
     // 0x98 ext_arr, 0xA0 ext_dic
-    // 0xA8 str_table_off, 0xB0 str_table_size
-    // Counts at 0xB8:
-    b.set_u16(0xBA, file.models.len() as u16);
-    b.set_u16(0xBC, file.skeletal_anims.len() as u16);
-    b.set_u16(0xBE, file.material_anims.len() as u16);
-    b.set_u16(0xC0, file.bone_vis_anims.len() as u16);
-    b.set_u16(0xC6, all_externals.len() as u16);
+    // 0xA8 reserved, 0xB0 first string, 0xB8 string pool size, then the counts
+    b.set_u16(0xBC, file.models.len() as u16);
+    b.set_u16(0xBE, file.skeletal_anims.len() as u16);
+    b.set_u16(0xC0, file.material_anims.len() as u16);
+    b.set_u16(0xC2, file.bone_vis_anims.len() as u16);
+    b.set_u16(0xC8, all_externals.len() as u16);
 
     // Track places that must be patched with `mem_pool_off` (sec3) and `buf_info` (sec1).
     let mut mem_pool_patch_sites: Vec<usize> = Vec::new();
@@ -448,9 +448,9 @@ pub fn write_bfres(file: &BfresFile) -> Result<Vec<u8>> {
     b.buf.extend_from_slice(b"_STR");
     b.u32(0); // next block
     b.u64(0); // block size
-    b.u32(b.strings.len() as u32);
+    b.u32(b.strings.len() as u32 - 1); // the empty string is not counted
     let str_table_content_off = b.pos();
-    b.set_sec0_ptr(0xA8, str_table_content_off);
+    b.set_sec0_ptr(0xB0, str_table_content_off);
 
     let mut str_offsets = Vec::with_capacity(b.strings.len());
     let strings_clone = std::mem::take(&mut b.strings);
@@ -462,9 +462,8 @@ pub fn write_bfres(file: &BfresFile) -> Result<Vec<u8>> {
         b.u8(0);
     }
     let str_blk_size = (b.pos() - str_blk_off) as u32;
-    b.set_u32(str_blk_off + 4, str_blk_size);
     b.set_u64(str_blk_off + 8, str_blk_size as u64);
-    b.set_u32(0xB0, (b.pos() - str_table_content_off) as u32);
+    b.set_u32(0xB8, (b.pos() - str_table_content_off) as u32);
 
     // Patch file name at header +0x10 (points to string chars, not length prefix)
     let file_name_idx = *b.str_map.get(&file.name).unwrap_or(&0);
@@ -687,13 +686,14 @@ fn write_vertex_buffer(
     // base + 16: memory pool pointer (patched to sec3)
     mem_pool_sites.push(base + 16);
 
-    // base + 32: runtime buffer pointer array (N * 8 zeros)
+    // Scratch the game fills in: a 0x48 byte buffer object (+24) and a pointer (+32) per buffer.
     let buf_cnt = enc.sub_sizes.len();
     if buf_cnt > 0 {
         b.align(8);
         let rt_bufs = b.pos();
-        b.set_sec0_ptr(base + 32, rt_bufs);
-        b.buf.resize(rt_bufs + buf_cnt * 0x20, 0);
+        b.set_sec0_ptr(base + 24, rt_bufs);
+        b.set_sec0_ptr(base + 32, rt_bufs + buf_cnt * 0x48);
+        b.buf.resize(rt_bufs + buf_cnt * 0x50, 0);
 
         // base + 40: size_info array (16 bytes each: u32 size, 12 bytes pad)
         b.align(8);
@@ -721,7 +721,8 @@ fn write_vertex_buffer(
     b.buf[base + 69] = buf_cnt as u8;
     b.set_u16(base + 70, idx);
     b.set_u32(base + 72, vb.vertex_count);
-    b.buf[base + 76] = vb.skin_count;
+    b.set_u16(base + 76, vb.skin_count as u16);
+    b.set_u16(base + 78, 8); // buffer alignment
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -761,10 +762,10 @@ fn write_shape(
             // mo + 8: memory pool (sec3)
             mem_pool_sites.push(mo + 8);
 
-            // mo + 16: runtime NVN buffer struct (0x20 bytes)
+            // mo + 16: runtime buffer object (0x48 bytes)
             b.align(8);
             let rt_off = b.pos();
-            b.buf.resize(rt_off + 0x20, 0);
+            b.buf.resize(rt_off + 0x48, 0);
             b.set_sec0_ptr(mo + 16, rt_off);
 
             // mo + 24: size_info (16 bytes: u32 byte_len, 12 pad)
@@ -794,11 +795,11 @@ fn write_shape(
         }
     }
 
-    // Bounding box (1 per LOD: center vec3 + extent vec3 = 24 bytes) & bounding radius (1 f32 per LOD)
+    // Bounding boxes (per LOD: its submesh, then the total; center vec3 + extent vec3 = 24 bytes) & bounding radius (1 f32 per LOD)
     let box_cnt = lods.len().max(1);
     b.align(8);
     let bbox_off = b.pos();
-    for _ in 0..box_cnt {
+    for _ in 0..box_cnt * 2 {
         for c in bbox_center {
             b.f32(c);
         }
@@ -909,10 +910,10 @@ fn write_material(b: &mut BfresBuilder, mo: usize, idx: u16, mat: &Material) {
         b.set_sec0_ptr(sao + 40, spd);
         b.set_sec0_ptr(sao + 48, oa);
         b.set_sec0_ptr(sao + 56, od);
-        b.set_u16(sao + 64, 0); // revision
-        b.buf[sao + 66] = sa.attributes.len() as u8;
-        b.buf[sao + 67] = sa.samplers.len() as u8;
-        b.set_u16(sao + 68, sa.options.len() as u16);
+        // +64: u32 revision
+        b.buf[sao + 68] = sa.attributes.len() as u8;
+        b.buf[sao + 69] = sa.samplers.len() as u8;
+        b.set_u16(sao + 70, sa.options.len() as u16);
     }
 
     // Texture refs + runtime texture array
@@ -936,7 +937,7 @@ fn write_material(b: &mut BfresBuilder, mo: usize, idx: u16, mat: &Material) {
     if !mat.samplers.is_empty() {
         b.align(8);
         let rt_samp = b.pos();
-        b.buf.resize(rt_samp + mat.samplers.len() * 0x20, 0);
+        b.buf.resize(rt_samp + mat.samplers.len() * 0x78, 0);
         b.set_sec0_ptr(base + 48, rt_samp);
 
         b.align(8);
@@ -948,15 +949,13 @@ fn write_material(b: &mut BfresBuilder, mo: usize, idx: u16, mat: &Material) {
             b.buf[so] = samp.wrap_u.to_switch();
             b.buf[so + 1] = samp.wrap_v.to_switch();
             b.buf[so + 2] = samp.wrap_w.to_switch();
-            b.buf[so + 6] = samp.max_anisotropy;
-            let mip_bits: u16 = if samp.mip_linear { 2 } else { 1 };
-            let mag_bits: u16 = if samp.filter_linear { 2 } else { 1 };
-            let min_bits: u16 = if samp.filter_linear { 2 } else { 1 };
-            let filter_bits = mip_bits | (mag_bits << 2) | (min_bits << 4);
-            b.set_u16(so + 8, filter_bits);
-            b.set_u32(so + 12, samp.min_lod.to_bits());
-            b.set_u32(so + 16, samp.max_lod.to_bits());
-            b.set_u32(so + 20, samp.lod_bias.to_bits());
+            b.buf[so + 3] = samp.compare;
+            b.buf[so + 4] = samp.border;
+            b.buf[so + 5] = samp.max_anisotropy.max(1);
+            b.set_u16(so + 6, samp.packed_filter());
+            b.set_u32(so + 8, samp.min_lod.to_bits());
+            b.set_u32(so + 12, samp.max_lod.to_bits());
+            b.set_u32(so + 16, samp.lod_bias.to_bits());
         }
         let samp_names: Vec<String> = mat.samplers.iter().map(|s| s.name.clone()).collect();
         let samp_dic = b.write_dict(&samp_names);
@@ -1063,18 +1062,22 @@ fn write_material(b: &mut BfresBuilder, mo: usize, idx: u16, mat: &Material) {
         }
     }
 
-    // Runtime descriptor slot arrays for samplers & textures
-    if !mat.samplers.is_empty() {
+    // Volatile parameter flags (none set)
+    if !mat.params.is_empty() {
         b.align(8);
-        let sslots = b.pos();
-        b.buf.resize(sslots + mat.samplers.len() * 8, 0);
-        b.set_sec0_ptr(base + 128, sslots);
+        let vol = b.pos();
+        b.buf.resize(vol + align_up(mat.params.len(), 8) / 8, 0);
+        b.set_sec0_ptr(base + 112, vol);
     }
-    if tex_count > 0 {
-        b.align(8);
-        let tslots = b.pos();
-        b.buf.resize(tslots + tex_count * 8, 0);
-        b.set_sec0_ptr(base + 136, tslots);
+
+    // Descriptor slots for textures & samplers, unassigned until the game binds them
+    for (at, n) in [(128, tex_count), (136, mat.samplers.len())] {
+        if n > 0 {
+            b.align(8);
+            let slots = b.pos();
+            b.buf.resize(slots + n * 8, 0xFF);
+            b.set_sec0_ptr(base + at, slots);
+        }
     }
 
     // Trailing FMAT flags & counts at base + 144
@@ -1086,7 +1089,6 @@ fn write_material(b: &mut BfresBuilder, mo: usize, idx: u16, mat: &Material) {
     b.set_u16(base + 154, mat.params.len() as u16);
     b.set_u16(base + 156, 0); // volatile param count
     b.set_u16(base + 158, param_data_size as u16);
-    b.set_u16(base + 160, param_data_size as u16);
     b.set_u16(base + 162, mat.user_data.len() as u16);
 }
 
@@ -1198,7 +1200,8 @@ fn write_skeletal_anim(b: &mut BfresBuilder, so: usize, anim: &SkeletalAnim) {
                 }
                 if let Some(r) = ba.base.rotation {
                     bflags |= 1 << 4;
-                    for v in r {
+                    let w = if anim.rotation_mode == RotationMode::Euler { 1.0 } else { r[3] };
+                    for v in [r[0], r[1], r[2], w] {
                         b.f32(v);
                     }
                 }
@@ -1216,22 +1219,42 @@ fn write_skeletal_anim(b: &mut BfresBuilder, so: usize, anim: &SkeletalAnim) {
                     0x04 => bflags |= 1 << 6,
                     0x08 => bflags |= 1 << 7,
                     0x0C => bflags |= 1 << 8,
-                    0x10 => bflags |= 1 << 12,
-                    0x14 => bflags |= 1 << 13,
-                    0x18 => bflags |= 1 << 14,
+                    0x10 => bflags |= 1 << 13,
+                    0x14 => bflags |= 1 << 14,
+                    0x18 => bflags |= 1 << 15,
                     0x20 => bflags |= 1 << 9,
                     0x24 => bflags |= 1 << 10,
                     0x28 => bflags |= 1 << 11,
-                    0x2C => bflags |= 1 << 15,
+                    0x2C => bflags |= 1 << 12,
                     _ => {}
                 }
             }
-            // Base identity/zero optimization flags are left clear (safe for Switch runtime)
+            if let Some([x, y, z]) = ba.base.scale
+                && bflags & 0x1C0 == 0
+                && x == y
+                && y == z
+            {
+                bflags |= if x == 1.0 { 3 << 24 } else { 1 << 24 };
+            }
+            if let Some([x, y, z, _]) = ba.base.rotation
+                && bflags & 0x1E00 == 0
+                && x == 0.0
+                && y == 0.0
+                && z == 0.0
+            {
+                bflags |= 1 << 26;
+            }
+            if ba.base.translation == Some([0.0; 3]) && bflags & 0xE000 == 0 {
+                bflags |= 1 << 27;
+            }
+            // The game finds base values and curves through these fields, not by scanning.
+            let begin_base_translate = if ba.base.scale.is_some() { 3 } else { 0 }
+                + if ba.base.rotation.is_some() { 4 } else { 0 };
             b.set_u32(bo + 24, bflags);
-            b.buf[bo + 28] = 0; // begin_rotate
-            b.buf[bo + 29] = 0; // begin_translate
+            b.buf[bo + 28] = 3; // begin_rotate
+            b.buf[bo + 29] = 6; // begin_translate
             b.buf[bo + 30] = ba.curves.len() as u8;
-            b.buf[bo + 31] = 0;
+            b.buf[bo + 31] = begin_base_translate;
             b.set_u32(bo + 32, total_curves);
             total_curves += ba.curves.len() as u32;
         }
@@ -1257,7 +1280,7 @@ fn write_skeletal_anim(b: &mut BfresBuilder, so: usize, anim: &SkeletalAnim) {
         flags |= rot_bits << 12;
 
         // Baked size estimate (required by Switch runtime for curve evaluation scratch buffer)
-        let baked_size = total_curves.saturating_mul(anim.frame_count.max(1) * 4).max(64);
+        let baked_size = total_curves.saturating_mul((anim.frame_count + 8) * 4);
         b.set_u32(base + 56, flags);
         b.set_u32(base + 60, anim.frame_count);
         b.set_u32(base + 64, total_curves);
@@ -1284,26 +1307,23 @@ fn write_material_anim(b: &mut BfresBuilder, mo: usize, anim: &MaterialAnim) {
         b.set_sec0_ptr(mo + 0x28, bind_off);
     }
 
-    // Texture names (+0x38) & bind array (+0x40)
+    // Texture views (+0x38), names (+0x40) & descriptor slots (+0x58)
     if !anim.texture_names.is_empty() {
+        let n = anim.texture_names.len();
         b.align(8);
-        let tn_off = b.pos();
+        let views = b.pos(); // texture views, filled in by the game
+        b.buf.resize(views + n * 8, 0);
+        b.set_sec0_ptr(mo + 0x38, views);
+
+        let names = b.pos();
         for tn in &anim.texture_names {
             b.write_string_ptr(tn);
         }
-        b.set_sec0_ptr(mo + 0x38, tn_off);
+        b.set_sec0_ptr(mo + 0x40, names);
 
-        b.align(8);
-        let tb_off = b.pos();
-        for _ in &anim.texture_names {
-            b.u64(u64::MAX); // -1
-        }
-        b.set_sec0_ptr(mo + 0x40, tb_off);
-
-        b.align(8);
-        let ts_off = b.pos();
-        b.buf.resize(ts_off + anim.texture_names.len() * 8, 0);
-        b.set_sec0_ptr(mo + 0x58, ts_off);
+        let slots = b.pos();
+        b.buf.resize(slots + n * 8, 0xFF);
+        b.set_sec0_ptr(mo + 0x58, slots);
     }
 
     let mut total_curves = 0u16;
@@ -1324,15 +1344,16 @@ fn write_material_anim(b: &mut BfresBuilder, mo: usize, anim: &MaterialAnim) {
             let mut all_consts: Vec<(u32, u32)> = Vec::new();
 
             // 1. ShaderParam tracks
-            let param_curve_start = if entry.param_tracks.iter().any(|p| !p.curves.is_empty()) {
-                0u16
+            // Curve starts are counted over the whole animation, not per material.
+            let param_curve_start = if !entry.param_tracks.is_empty() {
+                total_curves
             } else {
                 u16::MAX
             };
             let mut param_infos_encoded: Vec<(String, u16, u16, u16, u16)> = Vec::new();
             for pt in &entry.param_tracks {
                 let begin_const = if pt.constants.is_empty() {
-                    u16::MAX
+                    0
                 } else {
                     let idx = all_consts.len() as u16;
                     for &(o, v) in &pt.constants {
@@ -1349,16 +1370,16 @@ fn write_material_anim(b: &mut BfresBuilder, mo: usize, anim: &MaterialAnim) {
                 };
                 param_infos_encoded.push((
                     pt.param_name.clone(),
-                    begin_const,
-                    pt.curves.len() as u16,
-                    0,
                     begin_curve,
+                    pt.curves.len() as u16,
+                    begin_const,
+                    pt.constants.len() as u16,
                 ));
             }
 
             // 2. TexturePattern tracks
-            let tp_curve_start = if entry.tex_patterns.iter().any(|t| t.curve.is_some()) {
-                all_curves.len() as u16
+            let tp_curve_start = if !entry.tex_patterns.is_empty() {
+                total_curves + all_curves.len() as u16
             } else {
                 u16::MAX
             };
@@ -1402,14 +1423,14 @@ fn write_material_anim(b: &mut BfresBuilder, mo: usize, anim: &MaterialAnim) {
                 b.align(8);
                 let pi_off = b.pos();
                 b.set_sec0_ptr(eo + 0x08, pi_off);
-                for (pname, bc, fc, ic, bcv) in &param_infos_encoded {
+                for (pname, curve, curves, constant, constants) in &param_infos_encoded {
                     b.write_string_ptr(pname);
-                    b.u16(*bc);
-                    b.u16(*fc);
-                    b.u16(*ic);
-                    b.u16(*bcv);
-                    b.u16(u16::MAX);
-                    b.u16(0);
+                    b.u16(*curve);
+                    b.u16(*curves);
+                    b.u16(0); // integer curves
+                    b.u16(*constant);
+                    b.u16(*constants);
+                    b.u16(u16::MAX); // sub bind index
                     b.u32(0);
                 }
             }
@@ -1468,7 +1489,7 @@ fn write_material_anim(b: &mut BfresBuilder, mo: usize, anim: &MaterialAnim) {
     }
 
     let flags: u32 = if anim.looping { 4 } else { 0 };
-    let baked_size = (total_curves as u32).saturating_mul(anim.frame_count.max(1) * 4).max(32);
+    let baked_size = (total_curves as u32).saturating_mul((anim.frame_count + 8) * 4).max(32);
     b.set_u32(mo + 0x60, flags);
     b.set_u16(mo + 0x64, anim.entries.len() as u16);
     b.set_u16(mo + 0x66, total_curves);
@@ -1799,6 +1820,7 @@ fn compute_shape_bounds(model: &Model, shape: &Shape) -> ([f32; 3], [f32; 3], f3
         0.5 * (max[1] - min[1]),
         0.5 * (max[2] - min[2]),
     ];
-    let radius = (extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2]).sqrt().max(0.01);
+    // The game measures the radius from the model's origin, not from the box's center.
+    let radius = (glam::Vec3::from(center).length() + glam::Vec3::from(extent).length()).max(0.01);
     (center, extent, radius)
 }

@@ -7,8 +7,9 @@ struct CameraUniform {
     view_mat: mat4x4<f32>,
     camera_pos: vec4<f32>,
     // x = shading_mode (0=Wii_UBER, 1=Albedo, 2=Normals, 3=VertColor, 4=UV, 5=Weights),
-    // y = highlight_bone_index (-1 if none), z = unused, w = unused
+    // y = highlight_bone_index (-1 if none), zw = viewport size in pixels
     debug_params: vec4<f32>,
+    view_proj_inv: mat4x4<f32>,
 };
 
 struct MaterialUniform {
@@ -208,27 +209,151 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(final_rgb, final_a);
 }
 
-// ---- Simple 3D Line Shader (Grid + Skeleton Bones) ----
+// ---- Floor grid ----
+// An endless grid on the ground, drawn as one full-screen triangle. Ported from ssbh_wgpu's
+// floor_grid.wgsl, after http://asliceofrendering.com/scene%20helper/2020/01/05/InfiniteGrid/
 
-struct LineVertexIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) color: vec4<f32>,
+struct GridOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) near_point: vec3<f32>,
+    @location(1) far_point: vec3<f32>,
 };
 
-struct LineVertexOut {
-    @builtin(position) clip_pos: vec4<f32>,
+struct GridFragment {
+    @builtin(frag_depth) depth: f32,
     @location(0) color: vec4<f32>,
 };
 
+fn unproject(x: f32, y: f32, z: f32) -> vec3<f32> {
+    let p = cam.view_proj_inv * vec4<f32>(x, y, z, 1.0);
+    return p.xyz / p.w;
+}
+
 @vertex
-fn vs_line(v: LineVertexIn) -> LineVertexOut {
-    var out: LineVertexOut;
-    out.clip_pos = cam.view_proj * vec4<f32>(v.pos, 1.0);
-    out.color = v.color;
+fn vs_grid(@builtin(vertex_index) index: u32) -> GridOut {
+    let x = f32(i32(index & 1u) * 4 - 1);
+    let y = f32(i32(index >> 1u) * 4 - 1);
+    var out: GridOut;
+    out.clip_pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.near_point = unproject(x, y, 0.0);
+    out.far_point = unproject(x, y, 1.0);
+    return out;
+}
+
+const FINE_LINE: f32 = 0.16;
+const MAJOR_LINE: f32 = 0.34;
+
+// Coverage of grid lines spaced `cell` apart, about one pixel wide.
+fn grid_lines(xz: vec2<f32>, cell: f32, world_deriv: vec2<f32>) -> f32 {
+    let lines = abs(fract(xz / cell - 0.5) - 0.5) * cell / world_deriv;
+    return 1.0 - min(min(lines.x, lines.y), 1.0);
+}
+
+@fragment
+fn fs_grid(in: GridOut) -> GridFragment {
+    let t = -in.near_point.y / (in.far_point.y - in.near_point.y);
+    let position = in.near_point + t * (in.far_point - in.near_point);
+    let clip = cam.view_proj * vec4<f32>(position, 1.0);
+    let raw_deriv = fwidth(position.xz);
+    let world_deriv = max(raw_deriv, vec2<f32>(1e-6));
+
+    var out: GridFragment;
+    out.color = vec4<f32>(0.0);
+    out.depth = clamp(clip.z / clip.w, 0.0, 1.0);
+    if (t <= 0.0 || t >= 1.0) {
+        return out;
+    }
+
+    // Fade with distance relative to the camera's height, so the grid reaches farther when looking
+    // down and fades sooner at grazing angles.
+    let height = max(abs(cam.camera_pos.y), 20.0);
+    let depth_fade = 1.0 - smoothstep(height * 8.0, height * 40.0, length(position - cam.camera_pos.xyz));
+
+    // Power-of-ten cells picked from the world size of a pixel, so lines stay 16 pixels apart or more.
+    let lod = log(length(world_deriv) * 16.0) / log(10.0);
+    let cell = pow(10.0, floor(lod));
+    let fade = fract(lod);
+    let level0 = grid_lines(position.xz, cell, world_deriv) * FINE_LINE * (1.0 - fade);
+    let level1 = grid_lines(position.xz, cell * 10.0, world_deriv) * mix(MAJOR_LINE, FINE_LINE, fade);
+    let level2 = grid_lines(position.xz, cell * 100.0, world_deriv) * MAJOR_LINE;
+    var color = vec3<f32>(1.0);
+    var alpha = max(max(level0, level1), level2) * depth_fade * (1.0 - t);
+
+    let axis_width = world_deriv * 1.5;
+    let on_x = 1.0 - min(abs(position.z) / axis_width.y, 1.0);
+    let on_z = 1.0 - min(abs(position.x) / axis_width.x, 1.0);
+    if (on_x > 0.0) {
+        color = vec3<f32>(0.91, 0.30, 0.30);
+        alpha = max(alpha, on_x * 0.9 * depth_fade);
+    }
+    if (on_z > 0.0) {
+        color = vec3<f32>(0.27, 0.51, 1.0);
+        alpha = max(alpha, on_z * 0.9 * depth_fade);
+    }
+    out.color = vec4<f32>(color * alpha, alpha);
+    return out;
+}
+
+// ---- Skeleton overlay ----
+// Each instance is a round-ended stick from `a` to `b` with a constant width in pixels. A joint is
+// a stick of no length, shaded as a ball.
+
+struct StickIn {
+    @location(0) a: vec3<f32>,
+    @location(1) radius: f32,
+    @location(2) b: vec3<f32>,
+    @location(3) outline: f32,
+    @location(4) color: vec3<f32>,
+};
+
+struct StickOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) @interpolate(flat) size: vec3<f32>, // length, radius, outline
+    @location(2) @interpolate(flat) color: vec3<f32>,
+};
+
+@vertex
+fn vs_stick(@builtin(vertex_index) index: u32, stick: StickIn) -> StickOut {
+    var out: StickOut;
+    var a = cam.view_proj * vec4<f32>(stick.a, 1.0);
+    var b = cam.view_proj * vec4<f32>(stick.b, 1.0);
+    // Cut the part behind the camera off.
+    let near = 0.01;
+    if (a.w < near && b.w < near) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    if (a.w < near) {
+        a = mix(a, b, (near - a.w) / (b.w - a.w));
+    } else if (b.w < near) {
+        b = mix(b, a, (near - b.w) / (a.w - b.w));
+    }
+    let half_size = cam.debug_params.zw * 0.5;
+    let pa = a.xy / a.w * half_size;
+    let pb = b.xy / b.w * half_size;
+    let len = length(pb - pa);
+    let along = select(vec2<f32>(1.0, 0.0), (pb - pa) / max(len, 1e-6), len > 1e-3);
+    let side = vec2<f32>(-along.y, along.x);
+    let reach = stick.radius + stick.outline + 1.0;
+    out.local = vec2<f32>(
+        select(-reach, len + reach, (index & 1u) == 1u),
+        select(-reach, reach, (index & 2u) == 2u),
+    );
+    let pixel = pa + along * out.local.x + side * out.local.y;
+    out.clip_pos = vec4<f32>(pixel / half_size, 0.0, 1.0);
+    out.size = vec3<f32>(len, stick.radius, stick.outline);
+    out.color = stick.color;
     return out;
 }
 
 @fragment
-fn fs_line(in: LineVertexOut) -> @location(0) vec4<f32> {
-    return in.color;
+fn fs_stick(in: StickOut) -> @location(0) vec4<f32> {
+    let radius = in.size.y;
+    let d = length(vec2<f32>(in.local.x - clamp(in.local.x, 0.0, in.size.x), in.local.y));
+    let fill = clamp(radius + 0.5 - d, 0.0, 1.0);
+    let alpha = clamp(radius + in.size.z + 0.5 - d, 0.0, 1.0);
+    let ball = mix(0.6, 1.0, sqrt(max(1.0 - d * d / (radius * radius), 0.0)));
+    let color = in.color * select(1.0, ball, in.size.x < 0.5);
+    return vec4<f32>(mix(vec3<f32>(0.06, 0.06, 0.08), color, fill), alpha * mix(0.75, 1.0, fill));
 }

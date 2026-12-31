@@ -1,17 +1,67 @@
-//! Native Nintendo Switch BFSAR (`FSAR` v2.5) reader & surgical writer for NSMBU Deluxe `Sound.bfsar`.
+//! Switch `Sound.bfsar` (`FSAR` v2.5) reader and writer.
 //!
-//! Opens the 354 MB `Sound.bfsar` in milliseconds, maps sounds -> wave archives & BFWAV waves,
-//! tracks shared wave usage, supports instant single-wave playback without blank sequence padding,
-//! single & bulk WAV export, single & bulk WAV replacement, and surgical saving with preserved
-//! `STRG` / `INFO` / `FILE` offsets!
+//! Only the header, names and tables are read when opening, so the 354 MB archive opens at once.
+//! Saving lays the FILE block out again and copies every untouched file as it is.
 
 use super::{bfwar::BfwarFile, bfwav::BfwavFile};
 use crate::sarc::align_up;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Little-endian reads shared by the sound formats.
+#[derive(Clone, Copy)]
+pub(super) struct Bytes<'a>(pub &'a [u8]);
+
+impl Bytes<'_> {
+    fn array<const N: usize>(self, at: usize) -> Result<[u8; N]> {
+        self.0
+            .get(at..at.saturating_add(N))
+            .map(|b| b.try_into().unwrap())
+            .with_context(|| format!("sound data ends before {at:#x}"))
+    }
+
+    pub fn u8(self, at: usize) -> Result<u8> {
+        Ok(self.array::<1>(at)?[0])
+    }
+
+    pub fn u16(self, at: usize) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.array(at)?))
+    }
+
+    pub fn u32(self, at: usize) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array(at)?))
+    }
+
+    pub fn f32(self, at: usize) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.array(at)?))
+    }
+
+    /// A reference: its type, and its target (stored relative to `base`) unless it is empty.
+    pub fn reference(self, at: usize, base: usize) -> Result<(u16, Option<usize>)> {
+        let offset = self.u32(at + 4)?;
+        Ok((self.u16(at)?, (offset != u32::MAX).then_some(base + offset as usize)))
+    }
+
+    /// A counted table of references relative to the table.
+    pub fn reference_table(self, table: usize) -> Result<Vec<(u16, Option<usize>)>> {
+        (0..self.u32(table)? as usize).map(|i| self.reference(table + 4 + 8 * i, table)).collect()
+    }
+
+    /// Offset and size of a block listed in the file header.
+    pub fn block(self, kind: u16) -> Result<Option<(usize, usize)>> {
+        for i in 0..self.u16(0x10)? as usize {
+            let at = 0x14 + 12 * i;
+            if self.u16(at)? == kind {
+                return Ok(Some((self.u32(at + 4)? as usize, self.u32(at + 8)? as usize)));
+            }
+        }
+        Ok(None)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoundKind {
@@ -39,9 +89,15 @@ pub struct SoundEntry {
     pub kind: SoundKind,
     pub file_id: u32,
     pub volume: u8,
-    pub bank_ids: Vec<u32>,
-    /// Resolved `(war_file_id, wave_index)` references for direct instant wave playback & replace!
-    pub wave_refs: Vec<(u32, usize)>,
+    pub detail: SoundDetail,
+}
+
+#[derive(Debug, Clone)]
+pub enum SoundDetail {
+    Sequence { banks: Vec<u32>, start: u32, track_flags: u32 },
+    Wave { index: u32 },
+    Stream,
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +119,8 @@ pub struct FileLocation {
     pub is_internal: bool,
 }
 
+/// Cheap to clone: wave archives are shared, so a clone can be used on another thread.
+#[derive(Clone)]
 pub struct BfsarArchive {
     pub path: PathBuf,
     pub file_section_offset: usize,
@@ -70,13 +128,13 @@ pub struct BfsarArchive {
     pub strings: Vec<String>,
     pub sounds: Vec<SoundEntry>,
     pub wave_archives: Vec<WaveArchiveEntry>,
+    /// File id of each bank.
+    pub bank_files: Vec<u32>,
     pub files: Vec<FileLocation>,
     /// In-memory modified BFWAR archives keyed by `file_id`, written back on `save()`.
-    pub modified_wars: HashMap<u32, BfwarFile>,
+    pub modified_wars: HashMap<u32, Arc<BfwarFile>>,
     /// Cache of parsed BFWAR wave counts & headers loaded on demand.
-    war_cache: HashMap<u32, BfwarFile>,
-    /// Reverse lookup: `(war_file_id, wave_index)` -> list of sound labels sharing this wave.
-    pub wave_usage: HashMap<(u32, usize), Vec<String>>,
+    war_cache: HashMap<u32, Arc<BfwarFile>>,
 }
 
 impl BfsarArchive {
@@ -244,31 +302,14 @@ impl BfsarArchive {
             });
         }
 
-        // 3. Parse BankInfoTable (ref 2): map bank_idx -> list of WARC indices
+        // 3. Parse BankInfoTable (ref 2)
         let bt_off = ref_table(2);
-        let bank_cnt = u32_i(bt_off) as usize;
-        let mut bank_to_warcs: Vec<Vec<usize>> = vec![Vec::new(); bank_cnt];
-        let mut bank_file_ids: Vec<u32> = vec![u32::MAX; bank_cnt];
-        for i in 0..bank_cnt {
-            let rel = u32_i(bt_off + 4 + i * 8 + 4) as usize;
-            if rel == u32::MAX as usize {
-                continue;
-            }
-            let ba = bt_off + rel;
-            let file_id = u32_i(ba);
-            bank_file_ids[i] = file_id;
-            let warc_table_rel = u32_i(ba + 8) as usize;
-            if warc_table_rel != u32::MAX as usize {
-                let wt = ba + warc_table_rel;
-                let cnt = u32_i(wt) as usize;
-                for j in 0..cnt {
-                    // ItemId: low 24 bits = index
-                    let item_id = u32_i(wt + 4 + j * 4);
-                    let widx = (item_id & 0x00FF_FFFF) as usize;
-                    bank_to_warcs[i].push(widx);
-                }
-            }
-        }
+        let bank_files = (0..u32_i(bt_off) as usize)
+            .map(|i| match u32_i(bt_off + 4 + i * 8 + 4) {
+                u32::MAX => u32::MAX,
+                rel => u32_i(bt_off + rel as usize),
+            })
+            .collect();
 
         // 4. Parse SoundInfoTable (ref 0)
         let st_off = ref_table(0);
@@ -304,43 +345,25 @@ impl BfsarArchive {
                 other => SoundKind::Unknown(other),
             };
 
-            let mut bank_ids = Vec::new();
-            let mut wave_refs = Vec::new();
-            if detail_rel != u32::MAX as usize {
-                let da = sa + detail_rel;
-                if kind == SoundKind::Sequence {
-                    // SequenceSoundInfo: bankIdTableRef at +0 (type u16, pad u16, off u32)
-                    let bt_rel = u32_i(da + 4) as usize;
-                    if bt_rel != u32::MAX as usize {
-                        let btbl = da + bt_rel;
-                        let bcnt = u32_i(btbl) as usize;
-                        for j in 0..bcnt {
-                            let item_id = u32_i(btbl + 4 + j * 4);
-                            if item_id != u32::MAX {
-                                bank_ids.push(item_id & 0x00FF_FFFF);
-                            }
+            let da = sa + detail_rel;
+            let detail = match kind {
+                _ if detail_rel == u32::MAX as usize => SoundDetail::Unknown,
+                SoundKind::Sequence => {
+                    let banks = match u32_i(da + 4) {
+                        u32::MAX => Vec::new(),
+                        rel => {
+                            let table = da + rel as usize;
+                            (0..u32_i(table) as usize).map(|j| u32_i(table + 4 + j * 4) & 0xFF_FFFF).collect()
                         }
-                    }
-                } else if kind == SoundKind::Wave {
-                    // WaveSoundInfo: index(u32) at +0, allocate_track_count(u32) at +4
-                    let widx = u32_i(da) as usize;
-                    // For WSD, wave archive is linked via the WSD file's own wave index; record file_id for lazy inspection
-                    wave_refs.push((file_id, widx));
+                    };
+                    // Option 0 is where the sequence starts.
+                    let start = if u32_i(da + 12) & 1 != 0 { u32_i(da + 16) } else { 0 };
+                    SoundDetail::Sequence { banks, start, track_flags: u32_i(da + 8) }
                 }
-            }
-
-            // Link bank -> first WARC file_id so every SEQ sound knows its wave archive immediately
-            for &bid in &bank_ids {
-                if let Some(warcs) = bank_to_warcs.get(bid as usize) {
-                    for &warc_idx in warcs {
-                        if let Some(wa) = wave_archives.get(warc_idx) {
-                            if !wave_refs.iter().any(|&(fid, _)| fid == wa.file_id) {
-                                wave_refs.push((wa.file_id, 0));
-                            }
-                        }
-                    }
-                }
-            }
+                SoundKind::Wave => SoundDetail::Wave { index: u32_i(da) },
+                SoundKind::Stream => SoundDetail::Stream,
+                SoundKind::Unknown(_) => SoundDetail::Unknown,
+            };
 
             sounds.push(SoundEntry {
                 index: i,
@@ -348,17 +371,8 @@ impl BfsarArchive {
                 kind,
                 file_id,
                 volume,
-                bank_ids,
-                wave_refs,
+                detail,
             });
-        }
-
-        // Build wave_usage reverse index
-        let mut wave_usage: HashMap<(u32, usize), Vec<String>> = HashMap::new();
-        for s in &sounds {
-            for &wref in &s.wave_refs {
-                wave_usage.entry(wref).or_default().push(s.label.clone());
-            }
         }
 
         Ok(Self {
@@ -368,10 +382,10 @@ impl BfsarArchive {
             strings,
             sounds,
             wave_archives,
+            bank_files,
             files,
             modified_wars: HashMap::new(),
             war_cache: HashMap::new(),
-            wave_usage,
         })
     }
 
@@ -400,7 +414,7 @@ impl BfsarArchive {
         if !self.war_cache.contains_key(&war_file_id) {
             let bytes = self.read_internal_file(war_file_id)?;
             let war = BfwarFile::from_bytes(&bytes)?;
-            self.war_cache.insert(war_file_id, war);
+            self.war_cache.insert(war_file_id, Arc::new(war));
         }
         Ok(&self.war_cache[&war_file_id])
     }
@@ -415,16 +429,16 @@ impl BfsarArchive {
         BfwavFile::from_bytes(bytes)
     }
 
-    /// Replaces wave `(war_file_id, wave_index)` with a WAV file (auto-encoded to Switch DSP-ADPCM BFWAV!).
-    pub fn replace_wave_from_wav(
-        &mut self,
-        war_file_id: u32,
-        wave_index: usize,
-        wav_bytes: &[u8],
-        force_loop: Option<(bool, u32)>,
-    ) -> Result<()> {
-        let new_bfwav = BfwavFile::from_wav_bytes(wav_bytes, force_loop)?;
-        self.replace_wave_raw(war_file_id, wave_index, new_bfwav.raw_bytes)
+    /// Replaces a wave with a WAV or BFWAV file. A WAV takes over the channel count and loop setting
+    /// of the wave it replaces, which is what the game's sound data expects.
+    pub fn replace_wave(&mut self, war_file_id: u32, wave_index: usize, file: &[u8]) -> Result<()> {
+        if BfwavFile::is_bfwav(file) {
+            BfwavFile::from_bytes(file)?;
+            return self.replace_wave_raw(war_file_id, wave_index, file.to_vec());
+        }
+        let old = self.decode_wave(war_file_id, wave_index).ok();
+        let new = BfwavFile::from_wav_bytes(file, old.as_ref())?;
+        self.replace_wave_raw(war_file_id, wave_index, new.raw_bytes)
     }
 
     /// Replaces wave `(war_file_id, wave_index)` with raw BFWAV bytes.
@@ -435,10 +449,10 @@ impl BfsarArchive {
         bfwav_bytes: Vec<u8>,
     ) -> Result<()> {
         if !self.modified_wars.contains_key(&war_file_id) {
-            let existing = self.get_war(war_file_id)?.clone();
-            self.modified_wars.insert(war_file_id, existing);
+            self.get_war(war_file_id)?;
+            self.modified_wars.insert(war_file_id, self.war_cache[&war_file_id].clone());
         }
-        let war = self.modified_wars.get_mut(&war_file_id).unwrap();
+        let war = Arc::make_mut(self.modified_wars.get_mut(&war_file_id).unwrap());
         if wave_index >= war.waves.len() {
             bail!("wave index {wave_index} out of range ({} waves)", war.waves.len());
         }
@@ -446,97 +460,80 @@ impl BfsarArchive {
         Ok(())
     }
 
-    /// Bulk-exports all waves of matching wave archives or sounds to `out_dir` as `.wav` files!
-    pub fn bulk_export_war_waves(
-        &mut self,
-        war_file_id: u32,
-        prefix: &str,
-        out_dir: &Path,
-    ) -> Result<usize> {
-        std::fs::create_dir_all(out_dir)?;
-        let wave_count = self.get_war(war_file_id)?.waves.len();
-        let mut exported = 0usize;
-        for wi in 0..wave_count {
-            if let Ok(wav) = self.decode_wave(war_file_id, wi) {
-                let filename = format!("{prefix}_w{wi:03}.wav");
-                std::fs::write(out_dir.join(filename), wav.to_wav_bytes())?;
-                exported += 1;
-            }
-        }
-        Ok(exported)
-    }
-
-    /// Saves all modified BFWAR archives back into `dest_path` surgically (appends grown BFWARs
-    /// to the `FILE` section and updates their exact `(offset, size)` in `INFO` and header sizes,
-    /// keeping every untouched sound byte-identical and fast!).
+    /// Writes the archive with all replaced waves. The old file stays in place until the new one is
+    /// complete.
     pub fn save_to(&mut self, dest_path: &Path) -> Result<()> {
-        let mut data = std::fs::read(&self.path)
+        let mut source = File::open(&self.path)
             .with_context(|| format!("failed to read source BFSAR {:?}", self.path))?;
+        let body = self.file_section_offset + 8;
+        let mut head = vec![0u8; body];
+        source.read_exact(&mut head)?;
 
-        let file_body_start = self.file_section_offset + 8;
-
-        let modified_ids: Vec<u32> = self.modified_wars.keys().copied().collect();
-        for fid in modified_ids {
-            let new_war_bytes = self.modified_wars[&fid].to_bytes();
-            let loc = self
-                .files
-                .get_mut(fid as usize)
-                .with_context(|| format!("invalid file_id {fid}"))?;
-            if !loc.is_internal || loc.info_patch_offset == 0 {
-                continue;
+        // Files keep their order and start at multiples of 0x40, like in the game's archive.
+        let mut order: Vec<usize> = (0..self.files.len()).filter(|&i| self.files[i].is_internal && self.files[i].offset != u32::MAX).collect();
+        order.sort_by_key(|&i| self.files[i].offset);
+        let mut files = self.files.clone();
+        let mut end = body;
+        let mut replaced = HashMap::new();
+        for &i in &order {
+            let f = &mut files[i];
+            if let Some(war) = self.modified_wars.get(&f.file_id) {
+                let bytes = war.to_bytes();
+                f.size = bytes.len() as u32;
+                replaced.insert(i, bytes);
             }
-
-            if new_war_bytes.len() <= loc.size as usize {
-                // Fits in place!
-                let abs = file_body_start + loc.offset as usize;
-                data[abs..abs + new_war_bytes.len()].copy_from_slice(&new_war_bytes);
-                let new_sz = new_war_bytes.len() as u32;
-                data[loc.info_patch_offset + 4..loc.info_patch_offset + 8]
-                    .copy_from_slice(&new_sz.to_le_bytes());
-                loc.size = new_sz;
-            } else {
-                // Append aligned to end of FILE section
-                let new_abs = align_up(data.len(), 0x20);
-                data.resize(new_abs, 0);
-                data.extend_from_slice(&new_war_bytes);
-                let padded_end = align_up(data.len(), 0x20);
-                data.resize(padded_end, 0);
-
-                let new_rel = (new_abs - file_body_start) as u32;
-                let new_sz = new_war_bytes.len() as u32;
-                data[loc.info_patch_offset..loc.info_patch_offset + 4]
-                    .copy_from_slice(&new_rel.to_le_bytes());
-                data[loc.info_patch_offset + 4..loc.info_patch_offset + 8]
-                    .copy_from_slice(&new_sz.to_le_bytes());
-                loc.offset = new_rel;
-                loc.size = new_sz;
+            let start = align_up(end, 0x40);
+            f.offset = u32::try_from(start - body).context("the archive would pass 4 GB")?;
+            end = start + f.size as usize;
+            head[f.info_patch_offset..f.info_patch_offset + 4].copy_from_slice(&f.offset.to_le_bytes());
+            head[f.info_patch_offset + 4..f.info_patch_offset + 8].copy_from_slice(&f.size.to_le_bytes());
+        }
+        let total = u32::try_from(end).context("the archive would pass 4 GB")?;
+        let section = (end - self.file_section_offset) as u32;
+        head[0x0C..0x10].copy_from_slice(&total.to_le_bytes());
+        for i in 0..Bytes(&head).u16(0x10)? as usize {
+            let at = 0x14 + i * 12;
+            if Bytes(&head).u16(at)? == 0x2002 {
+                head[at + 8..at + 12].copy_from_slice(&section.to_le_bytes());
             }
         }
+        head[body - 4..].copy_from_slice(&section.to_le_bytes());
 
-        // Update total BFSAR file size and FILE section size in header & FILE block header
-        let total_sz = data.len() as u32;
-        let new_file_sec_sz = (data.len() - self.file_section_offset) as u32;
-        data[0x0C..0x10].copy_from_slice(&total_sz.to_le_bytes());
-        // FILE section entry in header is section 2 (0x14 + 2 * 12 = 0x2C -> size at 0x34)
-        let sec_cnt = u16::from_le_bytes(data[0x10..0x12].try_into().unwrap()) as usize;
-        for i in 0..sec_cnt {
-            let o = 0x14 + i * 12;
-            let tid = u16::from_le_bytes(data[o..o + 2].try_into().unwrap());
-            if tid == 0x2002 {
-                data[o + 8..o + 12].copy_from_slice(&new_file_sec_sz.to_le_bytes());
+        let temp = dest_path.with_extension("bfsar.tmp");
+        let write = || -> Result<()> {
+            let mut out = BufWriter::with_capacity(1 << 20, File::create(&temp)?);
+            out.write_all(&head)?;
+            let mut at = body;
+            let mut buf = Vec::new();
+            for &i in &order {
+                let start = body + files[i].offset as usize;
+                out.write_all(&[0; 0x40][..start - at])?;
+                let bytes = match replaced.get(&i) {
+                    Some(b) => b,
+                    None => {
+                        let old = &self.files[i];
+                        buf.resize(old.size as usize, 0);
+                        source.seek(SeekFrom::Start((body + old.offset as usize) as u64))?;
+                        source.read_exact(&mut buf)?;
+                        &buf
+                    }
+                };
+                out.write_all(bytes)?;
+                at = start + bytes.len();
             }
+            out.into_inner()?.sync_all()?;
+            drop(source);
+            std::fs::rename(&temp, dest_path)?;
+            Ok(())
+        };
+        if let Err(e) = write() {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.context(format!("failed to write {}", dest_path.display())));
         }
-        data[self.file_section_offset + 4..self.file_section_offset + 8]
-            .copy_from_slice(&new_file_sec_sz.to_le_bytes());
-
-        let mut out = File::create(dest_path)
-            .with_context(|| format!("failed to create {:?}", dest_path))?;
-        out.write_all(&data)?;
+        self.files = files;
         self.path = dest_path.to_path_buf();
-        self.file_section_size = new_file_sec_sz as usize;
-        for (fid, war) in self.modified_wars.drain() {
-            self.war_cache.insert(fid, war);
-        }
+        self.file_section_size = section as usize;
+        self.war_cache.extend(self.modified_wars.drain());
         Ok(())
     }
 

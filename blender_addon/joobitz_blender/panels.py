@@ -4,7 +4,7 @@ one-click Load / Replace / Save workflows, and Material Properties Shader Panel.
 import os
 import bpy
 
-from . import bridge, export_anim, export_model, import_anim, import_model, vis_anim
+from . import bridge, export_anim, export_model, import_anim, import_model, updates, vis_anim
 
 
 class JOOBITZ_UL_model_list(bpy.types.UIList):
@@ -35,6 +35,15 @@ class JOOBITZ_UL_anim_list(bpy.types.UIList):
         sub = row.row()
         sub.alignment = "RIGHT"
         sub.label(text=f"{item.frame_count}f")
+
+
+class JOOBITZ_UL_save_actions(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, "use", text=item.name)
+        sub = row.row()
+        sub.alignment = "RIGHT"
+        sub.label(text=item.status)
 
 
 class JOOBITZ_OT_open_in_studio(bpy.types.Operator):
@@ -98,6 +107,7 @@ class JOOBITZ_PT_main_panel(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.joobitz
 
+        updates.draw_news(layout)
         row = layout.row(align=True)
         row.prop(settings, "active_tab", expand=True)
         layout.separator()
@@ -199,12 +209,17 @@ class JOOBITZ_PT_main_panel(bpy.types.Panel):
 
         sbox = layout.box()
         sbox.label(text="2. Replace / Save Changes", icon="FILE_TICK")
+        sbox.prop(settings, "anim_model_szs")
+        sbox.prop(settings, "anim_loop")
         col = sbox.column(align=True)
         col.operator(export_anim.JOOBITZ_OT_replace_selected_anim.bl_idname, icon="FILE_REFRESH")
-        op = col.operator(export_anim.JOOBITZ_OT_export_anim.bl_idname, text="Save Active Action As...", icon="EXPORT")
-        op.export_all = False
-        op_all = col.operator(export_anim.JOOBITZ_OT_export_anim.bl_idname, text="Batch Save All Actions...", icon="DOCUMENTS")
-        op_all.export_all = True
+        opened = settings.show_more_save
+        sbox.prop(settings, "show_more_save", emboss=False, icon="TRIA_DOWN" if opened else "TRIA_RIGHT")
+        if opened:
+            col = sbox.column(align=True)
+            op = col.operator(export_anim.JOOBITZ_OT_export_anim.bl_idname, text="Save Copy As...", icon="EXPORT")
+            op.only_ticked = False
+            col.operator(export_anim.JOOBITZ_OT_pick_actions.bl_idname, icon="DOCUMENTS")
 
     def _draw_vis_tab(self, layout, context):
         vbox = layout.box()
@@ -246,6 +261,9 @@ class JOOBITZ_PT_main_panel(bpy.types.Panel):
             icon = "ERROR" if lvl == "ERROR" else ("INFO" if lvl == "WARNING" else "CHECKMARK")
             dbox.label(text=msg, icon=icon)
 
+        if not updates.has_news():
+            updates.draw_status(layout.box())
+
 
 class JOOBITZ_PT_material_shader(bpy.types.Panel):
     bl_label = "Joobitz NSMBU Material & Shader"
@@ -276,6 +294,7 @@ def draw_open_in_joobitz_header(self, context):
 CLASSES = (
     JOOBITZ_UL_model_list,
     JOOBITZ_UL_anim_list,
+    JOOBITZ_UL_save_actions,
     JOOBITZ_OT_open_in_studio,
     JOOBITZ_OT_limit_weights_4,
     JOOBITZ_OT_run_doctor,

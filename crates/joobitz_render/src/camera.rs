@@ -1,6 +1,7 @@
 //! Orbit/pan/zoom 3D camera with framing helpers.
 
 use glam::{Mat4, Vec3};
+use std::f32::consts::FRAC_PI_2;
 
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
@@ -24,20 +25,22 @@ impl Default for OrbitCamera {
 }
 
 impl OrbitCamera {
+    /// From the target toward the camera.
+    pub fn direction(&self) -> Vec3 {
+        let (sp, cp) = self.pitch.sin_cos();
+        let (sy, cy) = self.yaw.sin_cos();
+        Vec3::new(cp * sy, sp, cp * cy)
+    }
+
     pub fn eye(&self) -> Vec3 {
-        let cp = self.pitch.cos();
-        let offset = Vec3::new(
-            self.distance * cp * self.yaw.sin(),
-            self.distance * self.pitch.sin(),
-            self.distance * cp * self.yaw.cos(),
-        );
-        self.target + offset
+        self.target + self.direction() * self.distance
     }
 
     pub fn view_matrix(&self) -> Mat4 {
         let eye = self.eye();
-        let f = (self.target - eye).normalize();
-        let s = f.cross(Vec3::Y).normalize();
+        let f = -self.direction();
+        // From the yaw rather than from the up vector, so looking straight down works.
+        let s = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
         let u = s.cross(f);
         Mat4::from_cols_array(&[
             s.x, u.x, -f.x, 0.0,
@@ -63,7 +66,7 @@ impl OrbitCamera {
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * 0.007;
-        self.pitch = (self.pitch + dy * 0.007).clamp(-1.52, 1.52);
+        self.pitch = (self.pitch + dy * 0.007).clamp(-FRAC_PI_2, FRAC_PI_2);
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
@@ -80,27 +83,27 @@ impl OrbitCamera {
         self.distance = (self.distance * factor).clamp(1.0, 2000.0);
     }
 
+    /// Moves so the box fills the view, looking the way it already does.
     pub fn frame_bounds(&mut self, min: Vec3, max: Vec3) {
-        let center = 0.5 * (min + max);
-        let extent = (max - min).length().max(4.0);
-        self.target = center;
-        self.distance = (extent * 1.35).clamp(6.0, 800.0);
-        self.yaw = 0.28;
-        self.pitch = 0.18;
+        self.target = 0.5 * (min + max);
+        self.distance = ((max - min).length().max(4.0) * 1.35).clamp(6.0, 800.0);
     }
+}
 
-    pub fn set_front(&mut self) {
-        self.yaw = 0.0;
-        self.pitch = 0.05;
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn set_side(&mut self) {
-        self.yaw = std::f32::consts::FRAC_PI_2;
-        self.pitch = 0.05;
-    }
-
-    pub fn set_top(&mut self) {
-        self.yaw = 0.0;
-        self.pitch = 1.48;
+    #[test]
+    fn view_matrix_is_right_handed_from_every_side() {
+        for (yaw, pitch) in [(0.0, 0.0), (0.7, 0.4), (-2.0, -1.0), (0.0, FRAC_PI_2), (1.0, -FRAC_PI_2)] {
+            let camera = OrbitCamera { yaw, pitch, ..Default::default() };
+            let view = camera.view_matrix();
+            assert!((view.determinant() - 1.0).abs() < 1e-4);
+            // The target is straight ahead, and world up never points down on screen.
+            let target = view.transform_point3(camera.target);
+            assert!((target - Vec3::new(0.0, 0.0, -camera.distance)).length() < 1e-3, "{target}");
+            assert!(view.transform_vector3(Vec3::Y).y > -1e-4);
+        }
     }
 }

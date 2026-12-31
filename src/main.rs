@@ -1,10 +1,16 @@
 //! Joobitz — New Super Mario Bros. U Deluxe Model, Shader, Animation & Sound Studio.
 
+// Without this, Windows opens a console window along with the program.
+#![windows_subsystem = "windows"]
+
 mod app;
 mod audio_player;
 mod icons;
 mod panels;
 mod theme;
+mod update;
+#[cfg(test)]
+mod ui_tests;
 
 use app::JoobitzApp;
 use std::path::PathBuf;
@@ -39,9 +45,18 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    // With no console, an error has to be shown in a window to be seen at all.
+    let result = eframe::run_native(
         "Joobitz",
         options,
         Box::new(move |cc| Ok(Box::new(JoobitzApp::new(cc, initial_file)))),
-    )
+    );
+    if let Err(e) = &result {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Joobitz couldn't start")
+            .set_description(e.to_string())
+            .show();
+    }
+    result
 }
