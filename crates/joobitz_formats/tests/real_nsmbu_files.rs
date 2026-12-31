@@ -9,18 +9,17 @@ use joobitz_formats::sarc::SarcArchive;
 use joobitz_formats::NsmbuPackage;
 use std::path::PathBuf;
 
-fn eriiz_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("Eriiz modpack shit")
+/// Game files next to the repository, or in `JOOBITZ_TEST_FILES`. Tests skip themselves without them.
+fn game_files() -> PathBuf {
+    match std::env::var_os("JOOBITZ_TEST_FILES") {
+        Some(path) => path.into(),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../game-files"),
+    }
 }
 
 #[test]
 fn roundtrip_peach_and_mario_models_with_edits() {
-    let peach_path = eriiz_root()
+    let peach_path = game_files()
         .join("UDX Tools")
         .join("Reluxe-v0.0.4-windows")
         .join("Rom")
@@ -100,8 +99,8 @@ fn roundtrip_peach_and_mario_models_with_edits() {
 
 #[test]
 fn roundtrip_wario_and_peach_animations_and_update_frame_count() {
-    let wario_mdl_path = eriiz_root().join("Slotted Models (MOD)").join("WarioMdl.Nin_NX_NVN.szs");
-    let wario_anm_path = eriiz_root().join("Slotted Models (MOD)").join("WarioAnm.Nin_NX_NVN.szs");
+    let wario_mdl_path = game_files().join("Slotted Models (MOD)").join("WarioMdl.Nin_NX_NVN.szs");
+    let wario_anm_path = game_files().join("Slotted Models (MOD)").join("WarioAnm.Nin_NX_NVN.szs");
     if !wario_mdl_path.exists() || !wario_anm_path.exists() {
         eprintln!("SKIP: Wario files not found");
         return;
@@ -136,7 +135,7 @@ fn roundtrip_wario_and_peach_animations_and_update_frame_count() {
 
 #[test]
 fn read_vanilla_fbvs_and_fmaa_from_jyotyu_pack() {
-    let pack_path = eriiz_root()
+    let pack_path = game_files()
         .join("UDX Tools")
         .join("Reluxe-v0.0.4-windows")
         .join("Rom")
@@ -194,7 +193,7 @@ fn read_vanilla_fbvs_and_fmaa_from_jyotyu_pack() {
 
 #[test]
 fn read_sound_bfsar_and_dsp_adpcm_roundtrip() {
-    let bfsar_path = eriiz_root()
+    let bfsar_path = game_files()
         .join("UDX Tools")
         .join("Reluxe-v0.0.4-windows")
         .join("Rom")

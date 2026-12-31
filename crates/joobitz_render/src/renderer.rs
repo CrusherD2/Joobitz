@@ -60,9 +60,12 @@ struct MeshVertex {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct LineVertex {
-    pos: [f32; 3],
-    color: [f32; 4],
+struct Stick {
+    a: [f32; 3],
+    radius: f32,
+    b: [f32; 3],
+    outline: f32,
+    color: [f32; 3],
 }
 
 #[repr(C)]
@@ -72,6 +75,7 @@ struct CameraUniform {
     view_mat: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     debug_params: [f32; 4],
+    view_proj_inv: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -106,6 +110,9 @@ pub struct RenderOptions<'a> {
     pub shading: ShadingMode,
     pub show_grid: bool,
     pub show_skeleton: bool,
+    pub show_bone_axes: bool,
+    /// Size of the overlays' pixels, for high-DPI displays.
+    pub pixels_per_point: f32,
     pub show_wireframe: bool,
     pub attach_head: bool,
     pub selected_model: usize,
@@ -153,7 +160,8 @@ pub struct ViewportRenderer {
     opaque_pipeline: wgpu::RenderPipeline,
     opaque_cull_back_pipeline: wgpu::RenderPipeline,
     alpha_pipeline: wgpu::RenderPipeline,
-    line_pipeline: wgpu::RenderPipeline,
+    grid_pipeline: wgpu::RenderPipeline,
+    stick_pipeline: wgpu::RenderPipeline,
     _cam_bgl: wgpu::BindGroupLayout,
     mat_bgl: wgpu::BindGroupLayout,
     cam_buf: wgpu::Buffer,
@@ -168,8 +176,6 @@ pub struct ViewportRenderer {
     loaded_model_index: usize,
     head_shapes: Vec<GpuShape>,
     loaded_head_model_index: Option<usize>,
-    grid_vb: wgpu::Buffer,
-    grid_vert_count: u32,
     color_tex: Option<wgpu::Texture>,
     color_view: Option<wgpu::TextureView>,
     depth_view: Option<wgpu::TextureView>,
@@ -310,50 +316,70 @@ impl ViewportRenderer {
             "wii_uber_alpha",
         );
 
-        let line_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("line_pl"),
+        let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("overlay_pl"),
             bind_group_layouts: &[Some(&cam_bgl)],
             immediate_size: 0,
         });
-
-        let line_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("line_pipeline"),
-            layout: Some(&line_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_line"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<LineVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_line"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_overlay_pipeline =
+            |label, vertex, fragment, buffers: &[_], topology, blend, depth_compare| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&overlay_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(vertex),
+                        buffers,
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fragment),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState { topology, ..Default::default() },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(depth_compare),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+        let grid_pipeline = make_overlay_pipeline(
+            "grid_pipeline",
+            "vs_grid",
+            "fs_grid",
+            &[],
+            wgpu::PrimitiveTopology::TriangleList,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            wgpu::CompareFunction::LessEqual,
+        );
+        // Not depth-tested, so the skeleton shows in front of the model.
+        let stick_pipeline = make_overlay_pipeline(
+            "stick_pipeline",
+            "vs_stick",
+            "fs_stick",
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Stick>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3,
+                ],
+            })],
+            wgpu::PrimitiveTopology::TriangleStrip,
+            wgpu::BlendState::ALPHA_BLENDING,
+            wgpu::CompareFunction::Always,
+        );
 
         let cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cam_buf"),
@@ -428,13 +454,13 @@ impl ViewportRenderer {
         }
 
         let white_tex = upload_rgba_tex(device, queue, "white", 1, 1, &[255, 255, 255, 255]);
-        let (grid_vb, grid_vert_count) = build_grid_buffer(device);
 
         Self {
             opaque_pipeline,
             opaque_cull_back_pipeline,
             alpha_pipeline,
-            line_pipeline,
+            grid_pipeline,
+            stick_pipeline,
             _cam_bgl: cam_bgl,
             mat_bgl,
             cam_buf,
@@ -449,14 +475,21 @@ impl ViewportRenderer {
             loaded_model_index: usize::MAX,
             head_shapes: Vec::new(),
             loaded_head_model_index: None,
-            grid_vb,
-            grid_vert_count,
             color_tex: None,
             color_view: None,
             depth_view: None,
             size: (0, 0),
             clear_color: [0.145, 0.153, 0.176],
         }
+    }
+
+    /// Drops everything uploaded for a model.
+    pub fn clear(&mut self) {
+        self.textures.clear();
+        self.shapes.clear();
+        self.head_shapes.clear();
+        self.loaded_model_index = usize::MAX;
+        self.loaded_head_model_index = None;
     }
 
     pub fn upload_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bfres: &BfresFile) {
@@ -650,16 +683,27 @@ impl ViewportRenderer {
             view_proj: view_proj.to_cols_array_2d(),
             view_mat: view_mat.to_cols_array_2d(),
             camera_pos: camera.eye().extend(1.0).to_array(),
-            debug_params: [opts.shading as i32 as f32, highlight_pal_idx, 0.0, 0.0],
+            debug_params: [
+                opts.shading as i32 as f32,
+                highlight_pal_idx,
+                self.size.0 as f32,
+                self.size.1 as f32,
+            ],
+            view_proj_inv: view_proj.inverse().to_cols_array_2d(),
         };
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(&cam_u));
 
-        // Build optional skeleton line buffer
-        let skel_lines_vb = if opts.show_skeleton {
-            model.and_then(|m| build_skeleton_lines(device, m, &world_bones, opts.selected_bone))
-        } else {
-            None
-        };
+        let mut sticks = Vec::new();
+        if opts.show_skeleton && let Some(m) = model {
+            sticks = skeleton_sticks(m, &world_bones, camera, opts);
+        }
+        let sticks_vb = (!sticks.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skeleton_sticks"),
+                contents: bytemuck::cast_slice(&sticks),
+                usage: wgpu::BufferUsages::VERTEX,
+            })
+        });
 
         // Pre-create per-shape material bind groups (true = uses head_cam_bg)
         let mut opaque_draws: Vec<(&GpuShape, wgpu::BindGroup, bool, bool)> = Vec::new();
@@ -850,13 +894,6 @@ impl ViewportRenderer {
                 multiview_mask: None,
             });
 
-            if opts.show_grid {
-                rpass.set_pipeline(&self.line_pipeline);
-                rpass.set_bind_group(0, &self.cam_bg, &[]);
-                rpass.set_vertex_buffer(0, self.grid_vb.slice(..));
-                rpass.draw(0..self.grid_vert_count, 0..1);
-            }
-
             // Opaque + Alpha-Mask pass (respecting material front/both culling)
             for (shp, bg, cull_back, is_head) in &opaque_draws {
                 if *cull_back {
@@ -871,6 +908,13 @@ impl ViewportRenderer {
                 rpass.draw_indexed(0..shp.index_count, 0, 0..1);
             }
 
+            // After the opaque shapes, so it blends over nothing but the background.
+            if opts.show_grid {
+                rpass.set_pipeline(&self.grid_pipeline);
+                rpass.set_bind_group(0, &self.cam_bg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+
             // Translucent pass
             rpass.set_pipeline(&self.alpha_pipeline);
             for (shp, bg, is_head) in &alpha_draws {
@@ -881,12 +925,11 @@ impl ViewportRenderer {
                 rpass.draw_indexed(0..shp.index_count, 0, 0..1);
             }
 
-            // Skeleton overlay lines
-            if let Some((ref vb, count)) = skel_lines_vb {
-                rpass.set_pipeline(&self.line_pipeline);
+            if let Some(vb) = &sticks_vb {
+                rpass.set_pipeline(&self.stick_pipeline);
                 rpass.set_bind_group(0, &self.cam_bg, &[]);
                 rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.draw(0..count, 0..1);
+                rpass.draw(0..4, 0..sticks.len() as u32);
             }
         }
 
@@ -1191,71 +1234,45 @@ fn upload_rgba_tex(
     }
 }
 
-fn build_grid_buffer(device: &wgpu::Device) -> (wgpu::Buffer, u32) {
-    let mut verts = Vec::new();
-    let half = 20;
-    let step = 2.0f32;
-    let extent = half as f32 * step;
-    for i in -half..=half {
-        let p = i as f32 * step;
-        let c = if i == 0 {
-            [0.36, 0.38, 0.44, 0.9]
-        } else if i % 5 == 0 {
-            [0.26, 0.28, 0.33, 0.7]
-        } else {
-            [0.20, 0.22, 0.26, 0.5]
-        };
-        verts.push(LineVertex { pos: [-extent, 0.0, p], color: if i == 0 { [0.85, 0.28, 0.28, 0.85] } else { c } });
-        verts.push(LineVertex { pos: [extent, 0.0, p], color: if i == 0 { [0.85, 0.28, 0.28, 0.85] } else { c } });
-        verts.push(LineVertex { pos: [p, 0.0, -extent], color: if i == 0 { [0.28, 0.52, 0.92, 0.85] } else { c } });
-        verts.push(LineVertex { pos: [p, 0.0, extent], color: if i == 0 { [0.28, 0.52, 0.92, 0.85] } else { c } });
-    }
-    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("grid_vb"),
-        contents: bytemuck::cast_slice(&verts),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    (buf, verts.len() as u32)
-}
+/// The skeleton as sticks between joints, then the joints on top, nearest last.
+fn skeleton_sticks(model: &Model, world: &[Mat4], camera: &OrbitCamera, opts: &RenderOptions) -> Vec<Stick> {
+    const BONE: [f32; 3] = [0.85, 0.85, 0.85];
+    const SELECTED: [f32; 3] = [0.30, 0.55, 1.0];
+    let px = opts.pixels_per_point.max(0.5);
+    let color = |i| if opts.selected_bone == Some(i) { SELECTED } else { BONE };
+    let stick = |a: Vec3, b: Vec3, radius: f32, color| Stick {
+        a: a.to_array(),
+        radius: radius * px,
+        b: b.to_array(),
+        outline: px,
+        color,
+    };
+    let head = |i: usize| world[i].w_axis.truncate();
+    let bones = &model.skeleton.bones[..model.skeleton.bones.len().min(world.len())];
+    let eye = camera.eye();
 
-fn build_skeleton_lines(
-    device: &wgpu::Device,
-    model: &Model,
-    world: &[Mat4],
-    selected_bone: Option<usize>,
-) -> Option<(wgpu::Buffer, u32)> {
-    let mut verts = Vec::new();
-    for (i, bone) in model.skeleton.bones.iter().enumerate() {
-        let Some(&w) = world.get(i) else { continue };
-        let pos = w.w_axis.truncate();
-        let is_sel = selected_bone == Some(i);
-        let col = if is_sel {
-            [0.30, 0.65, 1.0, 1.0]
-        } else {
-            [0.98, 0.84, 0.22, 0.95]
-        };
-
-        if let Some(p) = bone.parent {
-            if let Some(&pw) = world.get(p) {
-                let ppos = pw.w_axis.truncate();
-                verts.push(LineVertex { pos: ppos.to_array(), color: col });
-                verts.push(LineVertex { pos: pos.to_array(), color: col });
+    let mut sticks: Vec<Stick> = bones
+        .iter()
+        .enumerate()
+        .filter_map(|(i, bone)| {
+            let parent = bone.parent.filter(|&p| p < bones.len())?;
+            Some(stick(head(parent), head(i), 1.0, color(parent)))
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..bones.len()).collect();
+    order.sort_by(|&a, &b| head(b).distance_squared(eye).total_cmp(&head(a).distance_squared(eye)));
+    for i in order {
+        let joint = head(i);
+        if opts.show_bone_axes {
+            let length = joint.distance(eye) * 0.022;
+            let axes = [world[i].x_axis, world[i].y_axis, world[i].z_axis];
+            for (axis, color) in axes.iter().zip([[0.91, 0.30, 0.30], [0.31, 0.78, 0.31], [0.27, 0.51, 1.0]]) {
+                let tip = joint + axis.truncate().normalize_or_zero() * length;
+                sticks.push(stick(joint, tip, 0.75, color));
             }
         }
-        // Small cross marker at each joint
-        let r = if is_sel { 0.45 } else { 0.22 };
-        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
-            verts.push(LineVertex { pos: (pos - axis * r).to_array(), color: col });
-            verts.push(LineVertex { pos: (pos + axis * r).to_array(), color: col });
-        }
+        let radius = if opts.selected_bone == Some(i) { 4.5 } else { 3.0 };
+        sticks.push(stick(joint, joint, radius, color(i)));
     }
-    if verts.is_empty() {
-        return None;
-    }
-    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("skel_lines"),
-        contents: bytemuck::cast_slice(&verts),
-        usage: wgpu::BufferUsages::VERTEX,
-    });
-    Some((buf, verts.len() as u32))
+    sticks
 }

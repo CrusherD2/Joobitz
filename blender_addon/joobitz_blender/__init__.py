@@ -18,7 +18,7 @@ from bpy.props import (
     StringProperty,
 )
 
-from . import bridge, export_anim, export_model, import_anim, import_model, panels, vis_anim
+from . import bridge, export_anim, export_model, import_anim, import_model, panels, updates, vis_anim
 
 
 class JoobitzAddonPreferences(bpy.types.AddonPreferences):
@@ -36,12 +36,20 @@ class JoobitzAddonPreferences(bpy.types.AddonPreferences):
         subtype="DIR_PATH",
         default="",
     )
+    check_updates: BoolProperty(
+        name="Check When Blender Starts",
+        description="Look for a newer version of this add-on on GitHub. Needs Blender's Allow Online Access",
+        default=True,
+    )
 
     def draw(self, context):
         layout = self.layout
         layout.label(text="Standalone Pure-Python NSMBU DX Backend (No external binaries required)", icon="CHECKMARK")
         layout.prop(self, "studio_path")
         layout.prop(self, "vanilla_models_dir")
+        box = layout.box()
+        updates.draw_status(box)
+        box.prop(self, "check_updates")
 
 
 class JoobitzModelListItem(bpy.types.PropertyGroup):
@@ -54,6 +62,12 @@ class JoobitzAnimListItem(bpy.types.PropertyGroup):
     name: StringProperty(name="Animation Name")
     frame_count: IntProperty(name="Frames")
     kind: StringProperty(name="Kind", default="FSKA")
+
+
+class JoobitzSaveActionItem(bpy.types.PropertyGroup):
+    name: StringProperty(name="Action")
+    use: BoolProperty(name="Save", description="Include this action in the copy", default=True)
+    status: StringProperty(name="Result")
 
 
 class JoobitzSceneSettings(bpy.types.PropertyGroup):
@@ -93,8 +107,30 @@ class JoobitzSceneSettings(bpy.types.PropertyGroup):
         subtype="FILE_PATH",
         default="",
     )
+    anim_model_szs: StringProperty(
+        name="Plays On",
+        description="Model .szs these animations play on in game. Its skeleton decides the bone axes that get saved",
+        subtype="FILE_PATH",
+        default="",
+    )
+    anim_loop: EnumProperty(
+        name="Loop",
+        items=[
+            ("KEEP", "As in File", "Keep the loop setting of the animation being replaced"),
+            ("ON", "On", "Save as a looping animation"),
+            ("OFF", "Off", "Save as a one-shot animation"),
+        ],
+        default="KEEP",
+    )
     anim_items: CollectionProperty(type=JoobitzAnimListItem)
     anim_item_index: IntProperty(name="Selected Animation", default=0)
+    show_more_save: BoolProperty(
+        name="More Save Options",
+        description="Save to a copy instead of the opened archive",
+        default=False,
+    )
+    save_items: CollectionProperty(type=JoobitzSaveActionItem)
+    save_item_index: IntProperty(name="Action", default=0)
     anim_search: StringProperty(
         name="Filter",
         description="Filter animations in the list",
@@ -156,6 +192,7 @@ CLASSES = (
     JoobitzAddonPreferences,
     JoobitzModelListItem,
     JoobitzAnimListItem,
+    JoobitzSaveActionItem,
     JoobitzSceneSettings,
     JoobitzMeshProperties,
     JoobitzMaterialProperties,
@@ -164,6 +201,7 @@ CLASSES = (
     *import_anim.CLASSES,
     *export_anim.CLASSES,
     *vis_anim.CLASSES,
+    *updates.CLASSES,
     *panels.CLASSES,
 )
 
@@ -177,9 +215,11 @@ def register():
     bpy.types.TOPBAR_MT_file_import.append(import_model.menu_func_import)
     bpy.types.TOPBAR_MT_file_export.append(export_model.menu_func_export)
     bpy.types.VIEW3D_HT_header.append(panels.draw_open_in_joobitz_header)
+    updates.register()
 
 
 def unregister():
+    updates.unregister()
     bpy.types.VIEW3D_HT_header.remove(panels.draw_open_in_joobitz_header)
     bpy.types.TOPBAR_MT_file_export.remove(export_model.menu_func_export)
     bpy.types.TOPBAR_MT_file_import.remove(import_model.menu_func_import)

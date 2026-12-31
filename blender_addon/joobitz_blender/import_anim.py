@@ -13,15 +13,18 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 
 from . import bridge
 from .export_model import find_target_armature
-from .import_model import ZUP_TO_YUP_MAT
 from .nsmbu import NsmbuPackage
 from .nsmbu.bfres import eval_curve
+from .retarget import RigMap, find_game_skeleton, sibling_model_path
 
 
 def scan_anim_archive(context, filepath: str) -> int:
     """Scans an animation .szs / .bfres and populates `scene.joobitz.anim_items` without importing."""
     pkg = NsmbuPackage.open_file(filepath)
     s = context.scene.joobitz
+    sibling = sibling_model_path(filepath)
+    if sibling and (not s.anim_model_szs or bpy.path.abspath(s.target_anim_szs) != filepath):
+        s.anim_model_szs = sibling
     s.target_anim_szs = filepath
     s.anim_items.clear()
     for a in pkg.bfres.skeletal_anims:
@@ -38,6 +41,30 @@ def scan_anim_archive(context, filepath: str) -> int:
     return len(s.anim_items)
 
 
+_TARGETS = {0x04: ("s", 0), 0x08: ("s", 1), 0x0C: ("s", 2), 0x10: ("t", 0), 0x14: ("t", 1), 0x18: ("t", 2),
+            0x20: ("r", 0), 0x24: ("r", 1), 0x28: ("r", 2), 0x2C: ("r", 3)}
+
+
+def _anim_local(ba, rotation_mode: str, rest: Matrix, frame: float) -> Matrix:
+    """A bone's local matrix at `frame`; anything the animation leaves out comes from `rest`."""
+    euler = rotation_mode == "Euler"
+    v = {"t": list(ba.base_translation or rest.to_translation()), "s": list(ba.base_scale or rest.to_scale())}
+    if ba.base_rotation is not None:
+        v["r"] = list(ba.base_rotation[:4])
+    elif euler:
+        v["r"] = list(rest.to_euler("XYZ")) + [0.0]
+    else:
+        q = rest.to_quaternion()
+        v["r"] = [q.x, q.y, q.z, q.w]
+    for c in ba.curves:
+        if c.target_offset in _TARGETS:
+            key, i = _TARGETS[c.target_offset]
+            v[key][i] = eval_curve(c, frame)
+    r = v["r"]
+    rot = Euler(r[:3], "XYZ").to_matrix() if euler else Quaternion((r[3], r[0], r[1], r[2])).normalized().to_matrix()
+    return Matrix.Translation(Vector(v["t"])) @ rot.to_4x4() @ Matrix.Diagonal((*v["s"], 1.0))
+
+
 def import_nsmbu_animations(
     context,
     filepath: str,
@@ -52,18 +79,6 @@ def import_nsmbu_animations(
     context.scene.joobitz.target_anim_szs = filepath
     if not arm.animation_data:
         arm.animation_data_create()
-
-    # Precompute rest local matrices in Y-up for PoseBone basis conversion!
-    # Note: in Blender, `p.matrix_local^-1 @ c.matrix_local == rest_local_yup` because YUP_TO_ZUP cancels out!
-    # Therefore `pb.matrix_basis == rest_local_yup^-1 @ anim_local_yup` directly (no extra Z-up conjugation!).
-    rest_local_yup = {}
-    for b in arm.data.bones:
-        w = ZUP_TO_YUP_MAT @ (arm.matrix_world @ b.matrix_local)
-        if b.parent:
-            pw = ZUP_TO_YUP_MAT @ (arm.matrix_world @ b.parent.matrix_local)
-            rest_local_yup[b.name] = pw.inverted_safe() @ w
-        else:
-            rest_local_yup[b.name] = w
 
     imported = 0
     matched_bones_total = 0
@@ -85,70 +100,41 @@ def import_nsmbu_animations(
 
         fcurves = bridge.get_action_fcurves(act, arm, create=True)
         fc = max(1, int(anim.frame_count))
+        game = find_game_skeleton(context, arm, filepath, aname)
+        rig = RigMap(arm, game)
+        rest_local = {
+            n: rig.game_inv[rig.game_parent[n]] @ rig.game_world[n] if rig.game_parent[n] else rig.game_world[n]
+            for n in rig.names
+        }
+        tracks = [ba for ba in anim.bones if ba.name in rest_local]
+        matched_bones_total += sum(ba.name in arm.pose.bones for ba in tracks)
 
-        for ba in anim.bones:
-            pb = arm.pose.bones.get(ba.name)
-            if not pb:
-                continue
-            matched_bones_total += 1
-            pb.rotation_mode = "XYZ"
-
-            rest_m = rest_local_yup.get(ba.name, Matrix.Identity(4))
-            rest_inv = rest_m.inverted_safe()
-            rest_t = rest_m.to_translation()
-            rest_r = rest_m.to_euler("XYZ")
-            rest_s = rest_m.to_scale()
-
-            dp_loc = f'pose.bones["{ba.name}"].location'
-            dp_rot = f'pose.bones["{ba.name}"].rotation_euler'
-            dp_scl = f'pose.bones["{ba.name}"].scale'
-            loc_fc = [fcurves.new(data_path=dp_loc, index=i) for i in range(3)]
-            rot_fc = [fcurves.new(data_path=dp_rot, index=i) for i in range(3)]
-            scl_fc = [fcurves.new(data_path=dp_scl, index=i) for i in range(3)]
-
-            prev_eul = None
-            for f in range(fc + 1):
-                t = list(ba.base_translation) if ba.base_translation is not None else [rest_t.x, rest_t.y, rest_t.z]
-                s = list(ba.base_scale) if ba.base_scale is not None else [rest_s.x, rest_s.y, rest_s.z]
-                if anim.rotation_mode == "Euler":
-                    r = list(ba.base_rotation[:3]) if ba.base_rotation is not None else [rest_r.x, rest_r.y, rest_r.z]
-                else:
-                    r = list(ba.base_rotation[:4]) if ba.base_rotation is not None else [0.0, 0.0, 0.0, 1.0]
-
-                for c in ba.curves:
-                    v = eval_curve(c, float(f))
-                    off = c.target_offset
-                    if off == 0x04: s[0] = v
-                    elif off == 0x08: s[1] = v
-                    elif off == 0x0C: s[2] = v
-                    elif off == 0x10: t[0] = v
-                    elif off == 0x14: t[1] = v
-                    elif off == 0x18: t[2] = v
-                    elif off == 0x20: r[0] = v
-                    elif off == 0x24: r[1] = v
-                    elif off == 0x28: r[2] = v
-                    elif off == 0x2C and len(r) > 3: r[3] = v
-
-                if anim.rotation_mode == "Euler":
-                    rmat = Euler((r[0], r[1], r[2]), "XYZ").to_matrix().to_4x4()
-                else:
-                    rmat = Quaternion((r[3], r[0], r[1], r[2])).normalized().to_matrix().to_4x4()
-
-                anim_local_yup = Matrix.Translation(Vector(t)) @ rmat @ Matrix.Diagonal((s[0], s[1], s[2], 1.0))
-                basis = rest_inv @ anim_local_yup
-                bt_loc = basis.to_translation()
-                bt_rot = basis.to_euler("XYZ", prev_eul) if prev_eul is not None else basis.to_euler("XYZ")
-                prev_eul = bt_rot
-                bt_scl = basis.to_scale()
-
-                bl_frame = float(f + 1)
-                for i in range(3):
-                    loc_fc[i].keyframe_points.insert(bl_frame, bt_loc[i], options={"FAST"})
-                    rot_fc[i].keyframe_points.insert(bl_frame, bt_rot[i], options={"FAST"})
-                    scl_fc[i].keyframe_points.insert(bl_frame, bt_scl[i], options={"FAST"})
-
-            for c in loc_fc + rot_fc + scl_fc:
-                c.update()
+        curves = {}
+        for n in rig.shared:
+            arm.pose.bones[n].rotation_mode = "XYZ"
+            curves[n] = [
+                [fcurves.new(data_path=f'pose.bones["{n}"].{prop}', index=i) for i in range(3)]
+                for prop in ("location", "rotation_euler", "scale")
+            ]
+        prev = {}
+        for f in range(fc + 1):
+            local = {ba.name: _anim_local(ba, anim.rotation_mode, rest_local[ba.name], float(f)) for ba in tracks}
+            for ba in tracks:
+                parent = local.get(rig.game_parent[ba.name])
+                if ba.segment_scale_compensate and parent is not None:
+                    ps = parent.to_scale()
+                    if any(abs(v - 1.0) > 1e-6 and abs(v) > 1e-6 for v in ps):
+                        local[ba.name] = Matrix.Diagonal((1 / ps.x, 1 / ps.y, 1 / ps.z, 1.0)) @ local[ba.name]
+            for n, basis in rig.game_to_pose(local).items():
+                eul = basis.to_euler("XYZ", prev[n]) if n in prev else basis.to_euler("XYZ")
+                prev[n] = eul
+                for fcs, values in zip(curves[n], (basis.to_translation(), eul, basis.to_scale())):
+                    for i in range(3):
+                        fcs[i].keyframe_points.insert(f + 1.0, values[i], options={"FAST"})
+        for groups in curves.values():
+            for fcs in groups:
+                for c in fcs:
+                    c.update()
 
         context.scene.frame_start = 1
         context.scene.frame_end = max(1, fc + 1)

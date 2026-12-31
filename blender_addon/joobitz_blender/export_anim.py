@@ -5,15 +5,18 @@
 
 import os
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import bpy
 from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
 
+from . import bridge
 from .export_model import find_target_armature
 from .import_model import ZUP_TO_YUP_MAT
 from .nsmbu import NsmbuPackage
+from .nsmbu.package import save_animations_into
+from .retarget import RigMap, find_game_skeleton
 from .nsmbu.bfres import (
     AnimCurve,
     BfresFile,
@@ -25,6 +28,7 @@ from .nsmbu.bfres import (
 
 
 def _make_linear_curve(target_offset: int, samples: List[Tuple[float, float]]) -> AnimCurve:
+    """Straight segments, stored as cubic keys: the only float curve type the game's own files use."""
     frames = [f for f, _ in samples]
     keys = []
     for i, (_, v) in enumerate(samples):
@@ -32,7 +36,7 @@ def _make_linear_curve(target_offset: int, samples: List[Tuple[float, float]]) -
         keys.append([float(v), float(delta), 0.0, 0.0])
     return AnimCurve(
         target_offset=target_offset,
-        interpolation="Linear",
+        interpolation="Hermite",
         pre_wrap="Clamp",
         post_wrap="Clamp",
         start_frame=frames[0] if frames else 0.0,
@@ -43,87 +47,82 @@ def _make_linear_curve(target_offset: int, samples: List[Tuple[float, float]]) -
     )
 
 
-def _sample_action_to_skeletal_anim(context, arm, action) -> SkeletalAnim:
+def _action_range(context, action) -> Tuple[int, int]:
+    start, end = (int(round(v)) for v in action.frame_range)
+    if end <= start:
+        start, end = context.scene.frame_start, context.scene.frame_end
+    return start, max(end, start + 1)
+
+
+def _sample_action_to_skeletal_anim(context, arm, action, name: str, looping: bool, game) -> Tuple[SkeletalAnim, float]:
     old_action = arm.animation_data.action if arm.animation_data else None
     old_frame = context.scene.frame_current
     if not arm.animation_data:
         arm.animation_data_create()
-    arm.animation_data.action = action
+    if arm.animation_data.action != action:
+        arm.animation_data.action = action
 
-    start_f = int(round(action.frame_range[0]))
-    end_f = int(round(action.frame_range[1]))
-    if end_f <= start_f:
-        start_f = context.scene.frame_start
-        end_f = context.scene.frame_end
-    frame_count = max(1, end_f - start_f)
+    start_f, end_f = _action_range(context, action)
+    frame_count = end_f - start_f
+    tracks = {}
+    try:
+        context.scene.frame_set(start_f)
+        rig = RigMap(arm, game)
+        if len(rig.shared) == 0:
+            raise RuntimeError(f"No bone of '{arm.name}' exists in {game.model_name}. Pick the right 'Plays On' model.")
+        for f_idx in range(frame_count + 1):
+            context.scene.frame_set(start_f + f_idx)
+            eval_arm = arm.evaluated_get(context.evaluated_depsgraph_get())
+            to_yup = ZUP_TO_YUP_MAT @ eval_arm.matrix_world
+            pose = {n: to_yup @ eval_arm.pose.bones[n].matrix for n in rig.shared}
+            for n, m in rig.pose_to_game(pose).items():
+                tr = tracks.setdefault(n, {"t": [], "r": [], "s": [], "prev": None})
+                # Staying near the previous frame keeps in-between frames from spinning at +-180 degrees
+                eul = m.to_euler("XYZ", tr["prev"]) if tr["prev"] is not None else m.to_euler("XYZ")
+                tr["prev"] = eul
+                ff = float(f_idx)
+                tr["t"].append((ff, list(m.to_translation())))
+                tr["r"].append((ff, list(eul)))
+                tr["s"].append((ff, [1.0 if abs(v - 1.0) < 1e-4 else v for v in m.to_scale()]))
+    finally:
+        if arm.animation_data.action != old_action:
+            arm.animation_data.action = old_action
+        context.scene.frame_set(old_frame)
 
-    pose_bones = [pb for pb in arm.pose.bones if not pb.name.startswith("BL_")]
-    tracks = {pb.name: {"t": [], "r": [], "s": []} for pb in pose_bones}
-
-    arm_world = arm.matrix_world
-    depsgraph = context.evaluated_depsgraph_get()
-
-    for f_idx in range(frame_count + 1):
-        context.scene.frame_set(start_f + f_idx)
-        depsgraph.update()
-        eval_arm = arm.evaluated_get(depsgraph)
-
-        world_yup = {}
-        for pb in eval_arm.pose.bones:
-            if not pb.name.startswith("BL_"):
-                world_yup[pb.name] = ZUP_TO_YUP_MAT @ (arm_world @ pb.matrix)
-
-        ff = float(f_idx)
-        for pb in pose_bones:
-            w = world_yup[pb.name]
-            local = (world_yup[pb.parent.name].inverted_safe() @ w) if (pb.parent and pb.parent.name in world_yup) else w
-            t = local.to_translation()
-            r = local.to_euler("XYZ")
-            s = local.to_scale()
-            tracks[pb.name]["t"].append((ff, [float(t.x), float(t.y), float(t.z)]))
-            tracks[pb.name]["r"].append((ff, [float(r.x), float(r.y), float(r.z)]))
-            tracks[pb.name]["s"].append((ff, [float(s.x), float(s.y), float(s.z)]))
-
-    arm.animation_data.action = old_action
-    context.scene.frame_set(old_frame)
-
+    scaled = {n for n, tr in tracks.items() if any(v != 1.0 for _, row in tr["s"] for v in row)}
     bone_anims: List[BoneAnim] = []
-    for pb in pose_bones:
-        tr = tracks[pb.name]
+    for n in rig.names:
+        if n not in tracks:
+            continue
+        tr = tracks[n]
         curves: List[AnimCurve] = []
-        b_s = tr["s"][0][1]
-        b_r = tr["r"][0][1] + [0.0]
-        b_t = tr["t"][0][1]
-
-        def add_if_animated(series, offsets):
+        for series, offsets in ((tr["s"], (0x04, 0x08, 0x0C)), (tr["r"], (0x20, 0x24, 0x28)), (tr["t"], (0x10, 0x14, 0x18))):
             for ch, off in enumerate(offsets):
                 vals = [v[ch] for _, v in series]
                 if max(vals) - min(vals) > 1e-5:
                     curves.append(_make_linear_curve(off, [(f, v[ch]) for f, v in series]))
-
-        add_if_animated(tr["s"], (0x04, 0x08, 0x0C))
-        add_if_animated(tr["t"], (0x10, 0x14, 0x18))
-        add_if_animated(tr["r"], (0x20, 0x24, 0x28))
-
+        parent = rig.game_parent[n]
         bone_anims.append(
             BoneAnim(
-                name=pb.name,
-                segment_scale_compensate=True,
-                base_scale=b_s,
-                base_rotation=b_r,
-                base_translation=b_t,
+                name=n,
+                # The sampled locals already include the parent's scale
+                segment_scale_compensate=bool(parent) and parent not in scaled,
+                base_scale=tr["s"][0][1],
+                base_rotation=tr["r"][0][1] + [0.0],
+                base_translation=tr["t"][0][1],
                 curves=curves,
             )
         )
 
-    return SkeletalAnim(
-        name=action.name,
+    anim = SkeletalAnim(
+        name=name,
         frame_count=frame_count,
-        looping=bool(action.get("joobitz_loop", False)),
+        looping=looping,
         rotation_mode="Euler",
         scale_mode="Maya",
         bones=bone_anims,
     )
+    return anim, rig.error
 
 
 def _collect_vis_anims(context, arm, actions):
@@ -234,50 +233,60 @@ def _collect_vis_anims(context, arm, actions):
 def export_nsmbu_animations(
     context,
     filepath: str,
-    export_all_actions: bool = False,
+    actions: Optional[list] = None,
     override_anim_name: str = "",
-) -> int:
+) -> Tuple[int, str]:
+    """Saves `actions` (by default the active one) into `filepath`. Returns (count, note for the user)."""
     arm = find_target_armature(context)
     if not arm:
         raise RuntimeError("No Armature found.")
 
-    if export_all_actions:
-        actions = [a for a in bpy.data.actions if not a.name.startswith("VIS_")]
-    else:
+    if actions is None:
         if not arm.animation_data or not arm.animation_data.action:
             raise RuntimeError("Armature has no active Action to export.")
         actions = [arm.animation_data.action]
 
-    skeletal_anims = [_sample_action_to_skeletal_anim(context, arm, act) for act in actions]
-    if override_anim_name and len(skeletal_anims) == 1:
-        skeletal_anims[0].name = override_anim_name
-    bone_vis_anims, mat_vis_anims = _collect_vis_anims(context, arm, actions)
-
-    # Merge into existing target/template animation .szs if available
+    # Save into the opened animation .szs if there is one, so its other animations are kept
     target_tpl = bpy.path.abspath(context.scene.joobitz.target_anim_szs)
     tpl_path = target_tpl if (target_tpl and os.path.isfile(target_tpl)) else (filepath if os.path.isfile(filepath) else None)
+    existing = {a.name: a for a in NsmbuPackage.open_file(tpl_path).bfres.skeletal_anims} if tpl_path else {}
+
+    first_name = override_anim_name or actions[0].name
+    game = find_game_skeleton(context, arm, tpl_path or filepath, first_name)
+
+    skeletal_anims, misfit = [], 0.0
+    for act in actions:
+        name = override_anim_name if override_anim_name and len(actions) == 1 else act.name
+        loop_mode = context.scene.joobitz.anim_loop
+        if loop_mode != "KEEP":
+            looping = loop_mode == "ON"
+        elif name in existing:
+            looping = existing[name].looping
+        else:
+            looping = bool(act.get("joobitz_loop", act.use_cyclic))
+        anim, err = _sample_action_to_skeletal_anim(context, arm, act, name, looping, game)
+        skeletal_anims.append(anim)
+        misfit = max(misfit, err)
+    bone_vis_anims, mat_vis_anims = _collect_vis_anims(context, arm, actions)
+
     if tpl_path:
-        pkg = NsmbuPackage.open_file(tpl_path)
+        save_animations_into(tpl_path, filepath, skeletal_anims, mat_vis_anims, bone_vis_anims)
     else:
-        pkg = NsmbuPackage(BfresFile(name=Path(filepath).stem))
-
-    def upsert(lst, item):
-        for i, existing in enumerate(lst):
-            if existing.name == item.name:
-                lst[i] = item
-                return
-        lst.append(item)
-
-    for a in skeletal_anims:
-        upsert(pkg.bfres.skeletal_anims, a)
-    for bv in bone_vis_anims:
-        upsert(pkg.bfres.bone_vis_anims, bv)
-    for mv in mat_vis_anims:
-        upsert(pkg.bfres.material_anims, mv)
-
-    pkg.save_file(filepath)
+        NsmbuPackage(BfresFile(
+            name=Path(filepath).name.split(".")[0],
+            skeletal_anims=skeletal_anims,
+            material_anims=mat_vis_anims,
+            bone_vis_anims=bone_vis_anims,
+        )).save_file(filepath)
     context.scene.joobitz.last_exported_path = filepath
-    return len(skeletal_anims)
+
+    if game is None:
+        note = "WARNING: no game model known, so the rig's own bone axes were used. Set 'Plays On' if it looks folded."
+    elif misfit > 0.15:
+        note = f"WARNING: this rig's rest pose differs a lot from {game.model_name}. Check the result."
+    else:
+        note = f"matched to {game.model_name} in {os.path.basename(game.path)}"
+    return len(skeletal_anims), note
 
 
 class JOOBITZ_OT_replace_selected_anim(bpy.types.Operator):
@@ -297,11 +306,14 @@ class JOOBITZ_OT_replace_selected_anim(bpy.types.Operator):
             return {"CANCELLED"}
         target_name = s.anim_items[s.anim_item_index].name
         try:
-            export_nsmbu_animations(context, ap, export_all_actions=False, override_anim_name=target_name)
+            _, note = export_nsmbu_animations(context, ap, override_anim_name=target_name)
+            index = s.anim_item_index
             # Refresh list frame counts immediately!
             from . import import_anim
             import_anim.scan_anim_archive(context, ap)
-            self.report({"INFO"}, f"Replaced '{target_name}' and saved -> {os.path.basename(ap)}")
+            s.anim_item_index = index
+            self.report({"WARNING" if note.startswith("WARNING") else "INFO"},
+                        f"Replaced '{target_name}' in {os.path.basename(ap)} ({note})")
             return {"FINISHED"}
         except Exception as e:
             self.report({"ERROR"}, str(e))
@@ -310,25 +322,102 @@ class JOOBITZ_OT_replace_selected_anim(bpy.types.Operator):
 
 class JOOBITZ_OT_export_anim(bpy.types.Operator, ExportHelper):
     bl_idname = "joobitz.export_anim"
-    bl_label = "Save Anim .szs As..."
+    bl_label = "Save Anim Copy As..."
+    bl_description = (
+        "Save the Armature's active Action, under its own name, to a file you choose. "
+        "The file is a copy of the opened Anim .szs, which stays untouched"
+    )
     bl_options = {"REGISTER"}
 
     filename_ext = ".szs"
     filter_glob: StringProperty(default="*.szs;*.bfres", options={"HIDDEN"})
-    export_all: BoolProperty(
-        name="Batch Export All Actions",
-        description="Export every Action in the .blend file into the target animation .szs",
+    only_ticked: BoolProperty(
+        name="Ticked Actions",
+        description="Save the actions ticked in the list instead of the active one",
         default=False,
+        options={"HIDDEN", "SKIP_SAVE"},
     )
 
     def execute(self, context):
         try:
-            cnt = export_nsmbu_animations(context, self.filepath, export_all_actions=self.export_all)
-            self.report({"INFO"}, f"Saved {cnt} NSMBU DX animation(s) -> {os.path.basename(self.filepath)}")
+            actions = None
+            if self.only_ticked:
+                ticked = [bpy.data.actions.get(it.name) for it in context.scene.joobitz.save_items if it.use]
+                actions = [a for a in ticked if a]
+                if not actions:
+                    raise RuntimeError("Tick at least one action to save.")
+            cnt, note = export_nsmbu_animations(context, self.filepath, actions=actions)
+            self.report({"WARNING" if note.startswith("WARNING") else "INFO"},
+                        f"Saved {cnt} animation(s) to {os.path.basename(self.filepath)} ({note})")
             return {"FINISHED"}
         except Exception as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
 
 
-CLASSES = (JOOBITZ_OT_replace_selected_anim, JOOBITZ_OT_export_anim)
+def list_actions_to_save(context) -> None:
+    """Fills `save_items` with every pose Action, ticking the ones that move this rig's bones."""
+    arm = find_target_armature(context)
+    if not arm:
+        raise RuntimeError("No Armature found.")
+    s = context.scene.joobitz
+    opened = bpy.path.abspath(s.target_anim_szs)
+    existing = None
+    if opened and os.path.isfile(opened):
+        existing = {a.name for a in NsmbuPackage.open_file(opened).bfres.skeletal_anims}
+
+    s.save_items.clear()
+    s.save_item_index = 0
+    for act in bpy.data.actions:
+        if act.name.startswith("VIS_"):
+            continue
+        paths = {fc.data_path for fc in bridge.get_action_fcurves(act, None)}
+        bones = {p.split('"')[1] for p in paths if p.startswith('pose.bones["')}
+        if not bones and not any(p.startswith('["joobitz_') for p in paths):
+            continue
+        it = s.save_items.add()
+        it.name = act.name
+        it.use = not bones or any(b in arm.pose.bones for b in bones)
+        if not it.use:
+            it.status = "other rig"
+        elif existing is not None:
+            it.status = "replaces" if act.name in existing else "adds new"
+
+
+class JOOBITZ_OT_pick_actions(bpy.types.Operator):
+    bl_idname = "joobitz.pick_actions"
+    bl_label = "Save All Actions to Copy..."
+    bl_description = (
+        "Tick which Actions to save, then choose a file. "
+        "The file is a copy of the opened Anim .szs, which stays untouched"
+    )
+
+    def invoke(self, context, event):
+        try:
+            list_actions_to_save(context)
+        except Exception as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if not context.scene.joobitz.save_items:
+            self.report({"ERROR"}, "There are no animation Actions to save.")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(self, width=420, confirm_text="Choose File...")
+
+    def draw(self, context):
+        s = context.scene.joobitz
+        opened = bpy.path.abspath(s.target_anim_szs)
+        col = self.layout.column()
+        if opened and os.path.isfile(opened):
+            col.label(text=f"Saves a copy of {os.path.basename(opened)} with:")
+        else:
+            col.label(text="No Anim .szs is open, so these go into the file you choose:")
+        col.template_list("JOOBITZ_UL_save_actions", "", s, "save_items", s, "save_item_index", rows=8)
+
+    def execute(self, context):
+        if not any(it.use for it in context.scene.joobitz.save_items):
+            self.report({"ERROR"}, "Tick at least one action to save.")
+            return {"CANCELLED"}
+        return bpy.ops.joobitz.export_anim("INVOKE_DEFAULT", only_ticked=True)
+
+
+CLASSES = (JOOBITZ_OT_replace_selected_anim, JOOBITZ_OT_export_anim, JOOBITZ_OT_pick_actions)

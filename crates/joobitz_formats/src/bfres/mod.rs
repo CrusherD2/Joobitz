@@ -388,6 +388,30 @@ pub struct Sampler {
     pub min_lod: f32,
     pub max_lod: f32,
     pub max_anisotropy: u8,
+    /// Filter bits as stored in the file, so modes the two flags above cannot express survive.
+    #[serde(default = "default_filter_bits")]
+    pub filter_bits: u16,
+    #[serde(default)]
+    pub compare: u8,
+    #[serde(default)]
+    pub border: u8,
+}
+
+fn default_filter_bits() -> u16 {
+    0x2A
+}
+
+impl Sampler {
+    pub fn packed_filter(&self) -> u16 {
+        let mut bits = self.filter_bits;
+        if self.mip_linear != ((bits & 3) == 2) {
+            bits = (bits & !3) | if self.mip_linear { 2 } else { 1 };
+        }
+        if self.filter_linear != (((bits >> 2) & 3) != 1) {
+            bits = (bits & 3) | if self.filter_linear { 0x28 } else { 0x14 };
+        }
+        bits
+    }
 }
 
 impl Default for Sampler {
@@ -403,6 +427,9 @@ impl Default for Sampler {
             min_lod: 0.0,
             max_lod: 13.0,
             max_anisotropy: 1,
+            filter_bits: 0x2A,
+            compare: 0,
+            border: 0,
         }
     }
 }
@@ -469,6 +496,7 @@ pub enum ShaderParamType {
 }
 
 impl ShaderParamType {
+    /// Raw ids 16, 20 and 24 are reserved by the format.
     pub fn from_raw(v: u8) -> Option<Self> {
         Some(match v {
             0 => Self::Bool,
@@ -487,19 +515,19 @@ impl ShaderParamType {
             13 => Self::Float2,
             14 => Self::Float3,
             15 => Self::Float4,
-            16 => Self::Float2x2,
-            17 => Self::Float2x3,
-            18 => Self::Float2x4,
-            19 => Self::Float3x2,
-            20 => Self::Float3x3,
-            21 => Self::Float3x4,
-            22 => Self::Float4x2,
-            23 => Self::Float4x3,
-            24 => Self::Float4x4,
-            25 => Self::Srt2d,
-            26 => Self::Srt3d,
-            27 => Self::TexSrt,
-            28 => Self::TexSrtEx,
+            17 => Self::Float2x2,
+            18 => Self::Float2x3,
+            19 => Self::Float2x4,
+            21 => Self::Float3x2,
+            22 => Self::Float3x3,
+            23 => Self::Float3x4,
+            25 => Self::Float4x2,
+            26 => Self::Float4x3,
+            27 => Self::Float4x4,
+            28 => Self::Srt2d,
+            29 => Self::Srt3d,
+            30 => Self::TexSrt,
+            31 => Self::TexSrtEx,
             _ => return None,
         })
     }
@@ -522,19 +550,19 @@ impl ShaderParamType {
             Self::Float2 => 13,
             Self::Float3 => 14,
             Self::Float4 => 15,
-            Self::Float2x2 => 16,
-            Self::Float2x3 => 17,
-            Self::Float2x4 => 18,
-            Self::Float3x2 => 19,
-            Self::Float3x3 => 20,
-            Self::Float3x4 => 21,
-            Self::Float4x2 => 22,
-            Self::Float4x3 => 23,
-            Self::Float4x4 => 24,
-            Self::Srt2d => 25,
-            Self::Srt3d => 26,
-            Self::TexSrt => 27,
-            Self::TexSrtEx => 28,
+            Self::Float2x2 => 17,
+            Self::Float2x3 => 18,
+            Self::Float2x4 => 19,
+            Self::Float3x2 => 21,
+            Self::Float3x3 => 22,
+            Self::Float3x4 => 23,
+            Self::Float4x2 => 25,
+            Self::Float4x3 => 26,
+            Self::Float4x4 => 27,
+            Self::Srt2d => 28,
+            Self::Srt3d => 29,
+            Self::TexSrt => 30,
+            Self::TexSrtEx => 31,
         }
     }
 

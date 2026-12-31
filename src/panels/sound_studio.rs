@@ -1,709 +1,1508 @@
-//! Native NSMBU Deluxe `Sound.bfsar` Studio Panel.
+//! Sound tab: browse, play, export and replace the sounds of `Sound.bfsar`.
 //!
-//! Eliminates every frustration from the web-based sound tool:
-//! - Instant click-to-play & `Space` playback (no "Render and play" wait, no blank trailing silence!)
-//! - Full keyboard shortcuts: `Ctrl+S` Save, `Ctrl+Shift+S` Save As, `Ctrl+R` Replace WAV, `Ctrl+E` Export WAV, `Space` Play/Stop
-//! - Character quick-filter chips (Mario, Luigi, Peach, Toad, Toadette, Wario, Waluigi, Yoshi, BGM, Voices)
-//! - Multi-select checkboxes + Bulk Export Filtered/Selected WAVs + Bulk Replace from Folder!
-//! - Crisp waveform preview with live playhead & shared-wave usage warning!
+//! A sound is played the way the game plays it: its sequence or wave sound is rendered with the
+//! waves, pitches, volumes and pans it asks for. The waves it is made of are listed below it, and
+//! those are what gets replaced. Rendering, bulk exports and bulk replaces run on their own thread
+//! with a clone of the archive, so the window never freezes.
 
-use crate::audio_player::AudioPlayer;
+use crate::audio_player::{AudioPlayer, Clip};
 use crate::theme::{self, tokens};
-use egui::{Pos2, RichText, Sense, Stroke, Vec2};
+use anyhow::{Context, Result};
+use egui::{Key, Modifiers, Pos2, RichText, Sense, Stroke, Vec2};
 use joobitz_formats::audio::bfsar::{BfsarArchive, SoundKind};
 use joobitz_formats::audio::bfwav::BfwavFile;
-use std::collections::HashSet;
-use std::path::Path;
+use joobitz_formats::audio::synth;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+/// A wave: the index of its wave archive in the BFSAR, and its index in there.
+type WaveId = (usize, usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SoundBrowseMode {
+enum BrowseMode {
     Sounds,
     WaveArchives,
 }
 
+/// What the lists have selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Sound(usize),
+    WaveArchive(usize),
+}
+
+/// What the player has loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Sound(usize),
+    Wave(WaveId),
+}
+
+struct WaveInfo {
+    seconds: f32,
+    sample_rate: u32,
+    channels: usize,
+    looping: bool,
+}
+
+struct WaveRow {
+    id: WaveId,
+    info: Result<WaveInfo, String>,
+}
+
+struct LoadedClip {
+    source: Source,
+    clip: Clip,
+    peaks: Vec<(f32, f32)>,
+}
+
+/// What the loader thread sends back for a selection.
+struct Loaded {
+    rows: Vec<WaveRow>,
+    clip: Option<Result<LoadedClip, String>>,
+}
+
+/// The result of a bulk export or replace.
+#[derive(Default)]
+struct Report {
+    summary: String,
+    /// What was left out, by reason.
+    problems: BTreeMap<String, Vec<String>>,
+    /// The archive with its replaced waves.
+    archive: Option<BfsarArchive>,
+}
+
+#[derive(Clone, Default)]
+struct Progress {
+    done: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct Job {
+    title: String,
+    total: usize,
+    progress: Progress,
+    result: Receiver<Report>,
+}
+
 pub struct SoundStudioState {
     pub archive: Option<BfsarArchive>,
-    pub browse_mode: SoundBrowseMode,
-    pub search: String,
-    pub kind_filter: Option<SoundKind>,
-    pub selected_sound: Option<usize>,
-    pub selected_war_idx: Option<usize>,
-    pub selected_wave_in_war: usize,
-    pub checked_sounds: HashSet<usize>,
-    pub current_wave: Option<BfwavFile>,
-    pub current_wave_key: Option<(u32, usize)>,
-    pub waveform_peaks: Vec<(f32, f32)>,
-    pub loop_playback: bool,
-    pub volume: f32,
-    pub auto_play_on_select: bool,
     pub status_msg: String,
+    mode: BrowseMode,
+    search: String,
+    kind_filter: Option<SoundKind>,
+    /// Label prefix picked under Category, such as `SE_VOC_MA_`.
+    category: Option<Category>,
+    categories: Vec<Category>,
+    checked: HashSet<usize>,
+
+    selection: Option<Selection>,
+    rows: Vec<WaveRow>,
+    clip: Option<LoadedClip>,
+    clip_error: Option<String>,
+    loading: Option<Receiver<Loaded>>,
+    play_when_loaded: bool,
+
+    /// Sounds that play each wave, counted in the background after opening.
+    usage: HashMap<WaveId, Vec<usize>>,
+    usage_result: Option<Receiver<HashMap<WaveId, Vec<usize>>>>,
+
+    job: Option<Job>,
+    report: Option<Report>,
+
+    repeat: bool,
+    pub volume: f32,
+    auto_play: bool,
 }
 
 impl Default for SoundStudioState {
     fn default() -> Self {
         Self {
             archive: None,
-            browse_mode: SoundBrowseMode::Sounds,
+            status_msg: String::new(),
+            mode: BrowseMode::Sounds,
             search: String::new(),
             kind_filter: None,
-            selected_sound: None,
-            selected_war_idx: None,
-            selected_wave_in_war: 0,
-            checked_sounds: HashSet::new(),
-            current_wave: None,
-            current_wave_key: None,
-            waveform_peaks: Vec::new(),
-            loop_playback: false,
+            category: None,
+            categories: Vec::new(),
+            checked: HashSet::new(),
+            selection: None,
+            rows: Vec::new(),
+            clip: None,
+            clip_error: None,
+            loading: None,
+            play_when_loaded: false,
+            usage: HashMap::new(),
+            usage_result: None,
+            job: None,
+            report: None,
+            repeat: false,
             volume: 0.85,
-            auto_play_on_select: true,
-            status_msg: "Open romfs/Sound/Sound.bfsar to browse, play, export, and replace sounds.".into(),
+            auto_play: true,
         }
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Category {
+    name: String,
+    /// The label starts with this, or contains it when it starts with `_`.
+    pattern: String,
+    count: usize,
+}
+
+impl Category {
+    fn matches(&self, label: &str) -> bool {
+        if self.pattern.starts_with('_') {
+            label.contains(&self.pattern)
+        } else {
+            label.starts_with(&self.pattern)
+        }
+    }
+}
+
+/// Names for the codes the game's labels use. Codes without a sure name are shown as they are.
+const VOICE_NAMES: &[(&str, &str)] = &[
+    ("MA", "Mario"),
+    ("LU", "Luigi"),
+    ("PCH", "Peach"),
+    ("KO", "Toad"),
+    ("KO2", "Toad 2"),
+    ("KC", "Toadette"),
+    ("TT", "Nabbit"),
+    ("YS", "Yoshi"),
+    ("KP", "Bowser"),
+    ("JR", "Bowser Jr."),
+    ("KMC", "Kamek"),
+    ("ROY", "Roy"),
+    ("LUD", "Ludwig"),
+    ("WEN", "Wendy"),
+    ("MOR", "Morton"),
+    ("LEM", "Lemmy"),
+    ("LAR", "Larry"),
+];
+const GROUP_NAMES: &[(&str, &str)] = &[
+    ("VOC", "Voices"),
+    ("OBJ", "Objects"),
+    ("EMY", "Enemies"),
+    ("BOSS", "Bosses"),
+    ("PLY", "Player"),
+    ("SYS", "Menus and system"),
+    ("DEMO", "Cutscenes"),
+    ("MG", "Minigames"),
+    ("AMB", "Ambience"),
+];
+
+/// The categories found in the file's own labels, so a modded archive gets its own.
+fn find_categories<'a>(labels: impl Iterator<Item = &'a str>) -> Vec<Category> {
+    let mut music = 0;
+    let mut groups: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut voices: BTreeMap<&str, usize> = BTreeMap::new();
+    for label in labels {
+        if label.contains("_BGM_") {
+            music += 1;
+        }
+        let mut parts = label.split('_');
+        if parts.next() != Some("SE") {
+            continue;
+        }
+        let Some(group) = parts.next() else { continue };
+        *groups.entry(group).or_default() += 1;
+        if group == "VOC" && let Some(code) = parts.next() {
+            *voices.entry(code).or_default() += 1;
+        }
+    }
+    let list = |found: BTreeMap<&str, usize>, names: &[(&str, &str)], prefix: &str| {
+        let mut list: Vec<Category> = found
+            .into_iter()
+            .filter(|&(_, count)| count >= 5)
+            .map(|(code, count)| Category {
+                name: match names.iter().find(|(c, _)| *c == code) {
+                    Some((_, name)) => format!("{name} ({code})"),
+                    None => code.to_string(),
+                },
+                pattern: format!("{prefix}{code}_"),
+                count,
+            })
+            .collect();
+        list.sort_by_key(|c| std::cmp::Reverse(c.count));
+        list
+    };
+    let mut out = Vec::new();
+    if music > 0 {
+        out.push(Category { name: "Music (BGM)".into(), pattern: "_BGM_".into(), count: music });
+    }
+    out.extend(list(groups, GROUP_NAMES, "SE_"));
+    for mut voice in list(voices, VOICE_NAMES, "SE_VOC_") {
+        voice.name = format!("Voice: {}", voice.name);
+        out.push(voice);
+    }
+    out
+}
+
+fn archive_name(archive: &BfsarArchive, war: usize) -> String {
+    match archive.wave_archives.get(war) {
+        Some(w) if !w.label.is_empty() => w.label.clone(),
+        Some(w) => format!("warc_{}", w.file_id),
+        None => format!("warc_index_{war}"),
+    }
+}
+
+/// The file name (without extension) a wave is exported as, which a folder replace reads back.
+fn wave_name(archive: &BfsarArchive, (war, wave): WaveId) -> String {
+    format!("{}_w{wave:03}", safe_name(&archive_name(archive, war)))
+}
+
+fn safe_name(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Work on the archive
+// ---------------------------------------------------------------------------------------------
+
+fn decode(archive: &mut BfsarArchive, (war, wave): WaveId) -> Result<BfwavFile> {
+    let file_id = archive.wave_archives.get(war).context("no such wave archive")?.file_id;
+    archive.decode_wave(file_id, wave)
+}
+
+fn load_clip(archive: &mut BfsarArchive, source: Source) -> Result<LoadedClip> {
+    let clip = match source {
+        Source::Sound(i) => {
+            let sound = synth::render(archive, i)?;
+            Clip {
+                samples: Arc::new(sound.samples),
+                channels: 2,
+                sample_rate: sound.sample_rate,
+                looping: sound.looping,
+            }
+        }
+        Source::Wave(id) => {
+            let wave = decode(archive, id)?;
+            let (samples, channels, sample_rate) = wave.to_interleaved_f32();
+            let looping =
+                wave.looping.then_some((wave.loop_start as usize, samples.len() / channels.max(1) as usize));
+            Clip { samples: Arc::new(samples), channels, sample_rate, looping }
+        }
+    };
+    let peaks = waveform_peaks(&clip, 600);
+    Ok(LoadedClip { source, clip, peaks })
+}
+
+fn load_selection(archive: &mut BfsarArchive, selection: Selection, source: Option<Source>) -> Loaded {
+    let (waves, default_source): (Vec<WaveId>, _) = match selection {
+        Selection::Sound(i) => {
+            (synth::waves_used(archive, i).unwrap_or_default(), Some(Source::Sound(i)))
+        }
+        Selection::WaveArchive(war) => {
+            let file_id = archive.wave_archives[war].file_id;
+            let count = archive.get_war(file_id).map(|w| w.waves.len()).unwrap_or(0);
+            ((0..count).map(|wave| (war, wave)).collect(), None)
+        }
+    };
+    let rows = waves
+        .into_iter()
+        .map(|id| WaveRow {
+            id,
+            info: decode(archive, id)
+                .map(|w| WaveInfo {
+                    seconds: w.duration_seconds(),
+                    sample_rate: w.sample_rate,
+                    channels: w.channels.len(),
+                    looping: w.looping,
+                })
+                .map_err(|e| format!("{e:#}")),
+        })
+        .collect();
+    let clip = source
+        .or(default_source)
+        .map(|source| load_clip(archive, source).map_err(|e| format!("{e:#}")));
+    Loaded { rows, clip }
+}
+
+/// Lowest and highest sample of each of `bins` slices.
+fn waveform_peaks(clip: &Clip, bins: usize) -> Vec<(f32, f32)> {
+    let channels = clip.channels.max(1) as usize;
+    let frames = clip.frames();
+    let bins = bins.min(frames);
+    (0..bins)
+        .map(|b| {
+            let slice = &clip.samples[b * frames / bins * channels..(b + 1) * frames / bins * channels];
+            slice.iter().fold((0f32, 0f32), |(lo, hi), &s| (lo.min(s), hi.max(s)))
+        })
+        .collect()
+}
+
+/// Writes sounds as WAV files: as heard in the game, or the waves they are made of.
+fn export_sounds(
+    archive: &mut BfsarArchive,
+    sounds: &[usize],
+    raw_waves: bool,
+    folder: &Path,
+    progress: &Progress,
+) -> Report {
+    let mut waves: Vec<WaveId> = Vec::new();
+    let mut report = Report::default();
+    let mut written = 0;
+    let mut used_names = HashSet::new();
+    let mut seen = HashSet::new();
+    for &i in sounds {
+        if progress.cancel.load(Relaxed) {
+            break;
+        }
+        let label = archive.sounds[i].label.clone();
+        let result = if raw_waves {
+            synth::waves_used(archive, i).and_then(|used| {
+                waves.clear();
+                waves.extend(used.into_iter().filter(|&w| seen.insert(w)));
+                for &id in &waves {
+                    let bytes = decode(archive, id)?.to_wav_bytes();
+                    write_file(&folder.join(format!("{}.wav", wave_name(archive, id))), &bytes)?;
+                    written += 1;
+                }
+                Ok(())
+            })
+        } else {
+            synth::render(archive, i).and_then(|sound| {
+                let mut name = safe_name(&label);
+                // Windows file names ignore case.
+                if name.is_empty() || !used_names.insert(name.to_lowercase()) {
+                    name = format!("{name}_{i}");
+                    used_names.insert(name.to_lowercase());
+                }
+                write_file(&folder.join(format!("{name}.wav")), &sound.to_wav_bytes())?;
+                written += 1;
+                Ok(())
+            })
+        };
+        if let Err(e) = result {
+            report.problems.entry(format!("{e:#}")).or_default().push(label);
+        }
+        progress.done.fetch_add(1, Relaxed);
+    }
+    let what = if raw_waves { "waves" } else { "sounds" };
+    report.summary = format!("Exported {written} {what} to {}", folder.display());
+    finish(report, progress)
+}
+
+/// Writes every wave of a wave archive.
+fn export_waves(archive: &mut BfsarArchive, war: usize, folder: &Path, progress: &Progress) -> Report {
+    let mut report = Report::default();
+    let mut written = 0;
+    let file_id = archive.wave_archives[war].file_id;
+    let count = archive.get_war(file_id).map(|w| w.waves.len()).unwrap_or(0);
+    for wave in 0..count {
+        if progress.cancel.load(Relaxed) {
+            break;
+        }
+        let name = wave_name(archive, (war, wave));
+        let result = decode(archive, (war, wave))
+            .and_then(|w| write_file(&folder.join(format!("{name}.wav")), &w.to_wav_bytes()));
+        match result {
+            Ok(()) => written += 1,
+            Err(e) => report.problems.entry(format!("{e:#}")).or_default().push(name),
+        }
+        progress.done.fetch_add(1, Relaxed);
+    }
+    report.summary = format!("Exported {written} waves to {}", folder.display());
+    finish(report, progress)
+}
+
+/// Replaces waves with the files of a folder, matched by the names an export gives them. A file
+/// named after a sound replaces that sound's wave, if it has just one.
+fn replace_from_files(mut archive: BfsarArchive, files: &[PathBuf], progress: &Progress) -> Report {
+    let mut report = Report::default();
+    let mut names: HashMap<String, Vec<usize>> = HashMap::new();
+    for war in 0..archive.wave_archives.len() {
+        names.entry(safe_name(&archive_name(&archive, war)).to_lowercase()).or_default().push(war);
+    }
+    let sounds: HashMap<String, usize> =
+        archive.sounds.iter().enumerate().map(|(i, s)| (safe_name(&s.label).to_lowercase(), i)).collect();
+    let mut replaced = 0;
+    for path in files {
+        if progress.cancel.load(Relaxed) {
+            break;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+        let named_wave = stem
+            .rsplit_once("_w")
+            .and_then(|(war, wave)| Some((names.get(war)?, wave.parse::<usize>().ok()?)));
+        let target = if let Some((wars, wave)) = named_wave {
+            match wars.as_slice() {
+                [war] => Ok((*war, wave)),
+                _ => Err("several wave archives have this name".to_string()),
+            }
+        } else if let Some(&i) = sounds.get(&stem) {
+            match synth::waves_used(&mut archive, i).as_deref() {
+                Ok([id]) => Ok(*id),
+                Ok(waves) => Err(format!(
+                    "the sound is made of {} waves, so replace them one by one",
+                    waves.len()
+                )),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        } else {
+            Err("no sound or wave has this name".to_string())
+        };
+        let result = target.and_then(|(war, wave)| {
+            let file_id = archive.wave_archives[war].file_id;
+            std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| archive.replace_wave(file_id, wave, &bytes))
+                .map_err(|e| format!("{e:#}"))
+        });
+        match result {
+            Ok(()) => replaced += 1,
+            Err(e) => report
+                .problems
+                .entry(e)
+                .or_default()
+                .push(path.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+        }
+        progress.done.fetch_add(1, Relaxed);
+    }
+    report.summary = format!("Replaced {replaced} waves. Save (Ctrl+S) to write them to the file.");
+    if replaced == 0 {
+        report.summary = "Replaced nothing.".into();
+    }
+    report.archive = (replaced > 0).then_some(archive);
+    finish(report, progress)
+}
+
+fn finish(mut report: Report, progress: &Progress) -> Report {
+    if progress.cancel.load(Relaxed) {
+        report.summary.insert_str(0, "Cancelled. ");
+    }
+    report
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("can't write to {}", path.parent().unwrap_or(path).display()))
+}
+
+fn sound_files_in(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)?.flatten().map(|e| e.path()).collect();
+    files.retain(|p| {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("bfwav"))
+    });
+    files.sort();
+    Ok(files)
+}
+
+fn pick_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_folder()
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
 impl SoundStudioState {
-    pub fn open_file(&mut self, path: &Path) {
-        match BfsarArchive::open(path) {
-            Ok(arch) => {
-                self.status_msg = format!(
-                    "Loaded {} ({} sounds, {} wave archives)",
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    arch.sounds.len(),
-                    arch.wave_archives.len()
-                );
-                self.archive = Some(arch);
-                self.selected_sound = None;
-                self.selected_war_idx = None;
-                self.checked_sounds.clear();
-                self.current_wave = None;
-                self.current_wave_key = None;
-                self.waveform_peaks.clear();
-            }
+    /// Opens a file. When it is the one already open, the selection and filters stay.
+    pub fn open_file(&mut self, path: &Path, ctx: &egui::Context) -> bool {
+        let archive = match BfsarArchive::open(path) {
+            Ok(archive) => archive,
             Err(e) => {
-                self.status_msg = format!("Failed to open BFSAR: {e:#}");
+                self.status_msg = format!("Couldn't open {}: {e:#}", path.display());
+                return false;
             }
-        }
-    }
+        };
+        self.status_msg = format!(
+            "Loaded {} ({} sounds, {} wave archives)",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            archive.sounds.len(),
+            archive.wave_archives.len()
+        );
+        let status = std::mem::take(&mut self.status_msg);
+        let old_path = self.archive.as_ref().map(|a| a.path.clone());
+        let (mode, search) = (self.mode, std::mem::take(&mut self.search));
+        let (kind_filter, category, selection) = (self.kind_filter, self.category.take(), self.selection);
+        self.close();
+        self.status_msg = status;
+        self.categories = find_categories(archive.sounds.iter().map(|s| s.label.as_str()));
 
-    pub fn load_wave(&mut self, war_file_id: u32, wave_idx: usize, player: &mut AudioPlayer, auto_play: bool) {
-        let Some(ref mut arch) = self.archive else { return };
-        match arch.decode_wave(war_file_id, wave_idx) {
-            Ok(wav) => {
-                self.waveform_peaks = compute_waveform_peaks(&wav, 320);
-                self.current_wave_key = Some((war_file_id, wave_idx));
-                if auto_play {
-                    let (pcm, ch, sr) = wav.to_interleaved_f32();
-                    player.set_volume(self.volume);
-                    player.play_pcm(pcm, ch, sr, self.loop_playback || wav.looping);
+        let mut worker = archive.clone();
+        let repaint = ctx.clone();
+        let (send, receive) = channel();
+        std::thread::spawn(move || {
+            let mut usage: HashMap<WaveId, Vec<usize>> = HashMap::new();
+            for i in 0..worker.sounds.len() {
+                for id in synth::waves_used(&mut worker, i).unwrap_or_default() {
+                    usage.entry(id).or_default().push(i);
                 }
-                self.current_wave = Some(wav);
             }
-            Err(e) => {
-                self.status_msg = format!("Could not decode WARC {war_file_id} #{wave_idx}: {e:#}");
-                self.current_wave = None;
-                self.waveform_peaks.clear();
+            let _ = send.send(usage);
+            repaint.request_repaint();
+        });
+        self.usage_result = Some(receive);
+
+        let same_file = old_path.as_ref() == Some(&archive.path);
+        let selection = selection.filter(|s| match *s {
+            Selection::Sound(i) => i < archive.sounds.len(),
+            Selection::WaveArchive(i) => i < archive.wave_archives.len(),
+        });
+        self.archive = Some(archive);
+        if same_file {
+            self.mode = mode;
+            self.search = search;
+            self.kind_filter = kind_filter;
+            self.category = category;
+            if let Some(selection) = selection {
+                self.select(selection, None, false, ctx);
+            }
+        }
+        true
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.archive.as_ref().is_some_and(|a| a.is_dirty())
+    }
+
+    /// Closes the archive, keeping the playback settings.
+    pub fn close(&mut self) {
+        let old = std::mem::take(self);
+        (self.repeat, self.volume, self.auto_play) = (old.repeat, old.volume, old.auto_play);
+        if let Some(job) = old.job {
+            job.progress.cancel.store(true, Relaxed);
+        }
+    }
+
+    fn select(&mut self, selection: Selection, source: Option<Source>, play: bool, ctx: &egui::Context) {
+        let Some(archive) = &self.archive else { return };
+        if self.selection != Some(selection) {
+            self.rows.clear();
+            self.clip = None;
+        }
+        self.selection = Some(selection);
+        self.clip_error = None;
+        self.play_when_loaded = play;
+        let mut worker = archive.clone();
+        let repaint = ctx.clone();
+        let (send, receive) = channel();
+        std::thread::spawn(move || {
+            let _ = send.send(load_selection(&mut worker, selection, source));
+            repaint.request_repaint();
+        });
+        // Replacing the receiver drops the result of a selection that is no longer wanted.
+        self.loading = Some(receive);
+    }
+
+    fn load_wave(&mut self, id: WaveId, player: &mut AudioPlayer) {
+        let Some(archive) = &mut self.archive else { return };
+        match load_clip(archive, Source::Wave(id)) {
+            Ok(clip) => {
+                self.clip = Some(clip);
+                self.clip_error = None;
+                self.play(player);
+            }
+            Err(e) => self.clip_error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn play(&mut self, player: &mut AudioPlayer) {
+        if let Some(loaded) = &self.clip {
+            player.set_volume(self.volume);
+            if let Err(e) = player.play(&loaded.clip, self.repeat) {
+                self.clip_error = Some(format!("Couldn't play it: {e:#}"));
             }
         }
     }
 
-    pub fn export_current_wav(&mut self) {
-        let Some(ref wav) = self.current_wave else { return };
-        let default_name = self
-            .selected_sound
-            .and_then(|si| self.archive.as_ref().and_then(|a| a.sounds.get(si)))
-            .map(|s| format!("{}.wav", s.label))
-            .unwrap_or_else(|| {
-                if let Some((fid, wi)) = self.current_wave_key {
-                    format!("warc{fid}_w{wi:03}.wav")
-                } else {
-                    "sound.wav".into()
+    fn toggle_play(&mut self, player: &mut AudioPlayer) {
+        if player.is_playing() {
+            player.stop();
+        } else if self.clip.is_some() {
+            self.clip_error = None;
+            self.play(player);
+        } else if self.loading.is_some() {
+            self.play_when_loaded = true;
+        }
+    }
+
+    fn start_job(
+        &mut self,
+        title: String,
+        total: usize,
+        ctx: &egui::Context,
+        work: impl FnOnce(BfsarArchive, &Progress) -> Report + Send + 'static,
+    ) {
+        let Some(archive) = self.archive.clone() else { return };
+        let progress = Progress::default();
+        let (send, result) = channel();
+        let (repaint, thread_progress) = (ctx.clone(), progress.clone());
+        std::thread::spawn(move || {
+            let _ = send.send(work(archive, &thread_progress));
+            repaint.request_repaint();
+        });
+        self.report = None;
+        self.job = Some(Job { title, total, progress, result });
+    }
+
+    /// Takes in what the background threads have finished. Call once per frame.
+    pub fn poll(&mut self, ctx: &egui::Context, player: &mut AudioPlayer) {
+        const CRASHED: &str = "something went wrong while reading it";
+        if let Some(receiver) = &self.loading {
+            let loaded = match receiver.try_recv() {
+                Ok(loaded) => Some(loaded),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Loaded { rows: Vec::new(), clip: Some(Err(CRASHED.into())) })
                 }
-            });
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter("WAV Audio", &["wav"])
-            .save_file()
-        {
-            match std::fs::write(&path, wav.to_wav_bytes()) {
-                Ok(_) => self.status_msg = format!("Exported WAV -> {}", path.display()),
-                Err(e) => self.status_msg = format!("Export failed: {e}"),
+            };
+            if let Some(loaded) = loaded {
+                self.loading = None;
+                self.rows = loaded.rows;
+                match loaded.clip {
+                    Some(Ok(clip)) => {
+                        self.clip = Some(clip);
+                        if self.play_when_loaded {
+                            self.play(player);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        self.clip = None;
+                        self.clip_error = Some(e);
+                    }
+                    None => {}
+                }
             }
         }
-    }
-
-    pub fn replace_current_wav(&mut self, player: &mut AudioPlayer) {
-        let Some((fid, wi)) = self.current_wave_key else { return };
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("WAV or BFWAV Audio", &["wav", "bfwav"])
-            .pick_file()
-        {
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let res = if let Some(ref mut arch) = self.archive {
-                        if BfwavFile::is_bfwav(&bytes) {
-                            arch.replace_wave_raw(fid, wi, bytes)
-                        } else {
-                            arch.replace_wave_from_wav(fid, wi, &bytes, None)
-                        }
-                    } else {
-                        return;
-                    };
-                    match res {
-                        Ok(_) => {
-                            self.status_msg = format!(
-                                "Replaced WARC {fid} #{wi} from {} (press Ctrl+S to save Sound.bfsar)",
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            );
-                            self.load_wave(fid, wi, player, true);
-                        }
-                        Err(e) => self.status_msg = format!("Replace failed: {e:#}"),
+        if let Some(receiver) = &self.usage_result {
+            match receiver.try_recv() {
+                Ok(usage) => {
+                    self.usage = usage;
+                    self.usage_result = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.usage_result = None,
+            }
+        }
+        if let Some(job) = &self.job {
+            let report = match job.result.try_recv() {
+                Ok(report) => Some(report),
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    None
+                }
+                Err(TryRecvError::Disconnected) => {
+                    Some(Report { summary: format!("{} stopped: {CRASHED}.", job.title), ..Default::default() })
+                }
+            };
+            if let Some(mut report) = report {
+                self.job = None;
+                if let Some(archive) = report.archive.take() {
+                    self.archive = Some(archive);
+                    if let Some(selection) = self.selection {
+                        player.stop();
+                        self.clip = None;
+                        self.select(selection, None, false, ctx);
                     }
                 }
-                Err(e) => self.status_msg = format!("Failed to read file: {e}"),
+                self.status_msg = report.summary.clone();
+                self.report = Some(report);
             }
         }
-    }
-
-    pub fn save_in_place(&mut self) {
-        let Some(ref mut arch) = self.archive else { return };
-        let dest = arch.path.clone();
-        match arch.save_to(&dest) {
-            Ok(_) => self.status_msg = format!("Saved BFSAR -> {}", dest.display()),
-            Err(e) => self.status_msg = format!("Save failed: {e:#}"),
+        if let Some(e) = player.take_error() {
+            self.clip_error = Some(format!("The audio output device stopped: {e}"));
+        }
+        if player.is_playing() {
+            ctx.request_repaint();
         }
     }
 
-    pub fn save_as(&mut self) {
-        let Some(ref mut arch) = self.archive else { return };
-        if let Some(dest) = rfd::FileDialog::new()
+    // ----- Export, replace and save -----
+
+    fn export_source(&mut self, source: Source) {
+        let Some(archive) = &mut self.archive else { return };
+        let (name, bytes) = match source {
+            Source::Sound(i) => (
+                safe_name(&archive.sounds[i].label),
+                synth::render(archive, i).map(|s| s.to_wav_bytes()),
+            ),
+            Source::Wave(id) => (wave_name(archive, id), decode(archive, id).map(|w| w.to_wav_bytes())),
+        };
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.clip_error = Some(format!("Couldn't export it: {e:#}"));
+                return;
+            }
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{name}.wav"))
+            .add_filter("WAV audio", &["wav"])
+            .save_file()
+        else {
+            return;
+        };
+        self.status_msg = match write_file(&path, &bytes) {
+            Ok(()) => format!("Exported {}", path.display()),
+            Err(e) => format!("Export failed: {e:#}"),
+        };
+    }
+
+    fn replace_wave(&mut self, id: WaveId, player: &mut AudioPlayer, ctx: &egui::Context) {
+        let Some(path) =
+            rfd::FileDialog::new().add_filter("WAV or BFWAV audio", &["wav", "bfwav"]).pick_file()
+        else {
+            return;
+        };
+        let Some(archive) = &mut self.archive else { return };
+        let file_id = archive.wave_archives[id.0].file_id;
+        let result = std::fs::read(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| archive.replace_wave(file_id, id.1, &bytes));
+        match result {
+            Ok(()) => {
+                self.status_msg = format!(
+                    "Replaced {} with {}. Save (Ctrl+S) to write it to the file.",
+                    wave_name(archive, id),
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                player.stop();
+                if let Some(selection) = self.selection {
+                    // Play what was replaced, in the way it was being listened to.
+                    let source = match selection {
+                        Selection::Sound(_) => None,
+                        Selection::WaveArchive(_) => Some(Source::Wave(id)),
+                    };
+                    self.select(selection, source, true, ctx);
+                }
+            }
+            Err(e) => self.clip_error = Some(format!("Couldn't replace it: {e:#}")),
+        }
+    }
+
+    /// The wave that "Replace" applies to: the one playing, or the only one of the sound.
+    fn replace_target(&self) -> Option<WaveId> {
+        match (self.selection?, self.clip.as_ref().map(|c| c.source)) {
+            (_, Some(Source::Wave(id))) => Some(id),
+            (Selection::Sound(_), _) if self.rows.len() == 1 => Some(self.rows[0].id),
+            _ => None,
+        }
+    }
+
+    pub fn save(&mut self) -> bool {
+        let Some(path) = self.archive.as_ref().map(|a| a.path.clone()) else { return false };
+        self.save_to(&path)
+    }
+
+    pub fn save_as(&mut self) -> bool {
+        if self.archive.is_none() {
+            return false;
+        }
+        match rfd::FileDialog::new()
             .set_file_name("Sound.bfsar")
-            .add_filter("Switch Sound Archive", &["bfsar"])
+            .add_filter("Switch sound archive", &["bfsar"])
             .save_file()
         {
-            match arch.save_to(&dest) {
-                Ok(_) => self.status_msg = format!("Saved BFSAR -> {}", dest.display()),
-                Err(e) => self.status_msg = format!("Save failed: {e:#}"),
+            Some(path) => self.save_to(&path),
+            None => false,
+        }
+    }
+
+    fn save_to(&mut self, path: &Path) -> bool {
+        if self.job.is_some() {
+            self.status_msg = "Wait for the current export or replace to finish before saving.".into();
+            return false;
+        }
+        let Some(archive) = &mut self.archive else { return false };
+        match archive.save_to(path) {
+            Ok(()) => {
+                self.status_msg = format!("Saved {}", path.display());
+                true
+            }
+            Err(e) => {
+                self.status_msg = format!("Save failed: {e:#}");
+                false
             }
         }
     }
 
+    // ----- UI -----
+
     pub fn show(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
-        // Keyboard shortcuts right inside Sound Studio!
         let ctx = ui.ctx().clone();
-        if !ctx.egui_wants_keyboard_input() {
-            if ctx.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
-                self.save_in_place();
-            }
-            if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::S)) {
-                self.save_as();
-            }
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
-                self.export_current_wav();
-            }
-            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::R)) {
-                self.replace_current_wav(player);
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
-                if player.is_playing() {
-                    player.stop();
-                } else if let Some(ref wav) = self.current_wave {
-                    let (pcm, ch, sr) = wav.to_interleaved_f32();
-                    player.set_volume(self.volume);
-                    player.play_pcm(pcm, ch, sr, self.loop_playback || wav.looping);
-                }
-            }
-        }
-
-        // Top Action Bar
-        ui.horizontal(|ui| {
-            if ui.button("Open Sound.bfsar...").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Switch Sound Archive", &["bfsar"])
-                    .pick_file()
-                {
-                    self.open_file(&p);
-                }
-            }
-            let dirty = self.archive.as_ref().map(|a| a.is_dirty()).unwrap_or(false);
-            let save_lbl = if dirty { "Save (Ctrl+S) *" } else { "Save (Ctrl+S)" };
-            if ui.add_enabled(self.archive.is_some(), egui::Button::new(save_lbl)).clicked() {
-                self.save_in_place();
-            }
-            if ui.add_enabled(self.archive.is_some(), egui::Button::new("Save As...")).clicked() {
-                self.save_as();
-            }
-            ui.separator();
-            ui.selectable_value(&mut self.browse_mode, SoundBrowseMode::Sounds, "Sounds");
-            ui.selectable_value(&mut self.browse_mode, SoundBrowseMode::WaveArchives, "Wave Archives (WARC)");
-            ui.separator();
-            ui.checkbox(&mut self.auto_play_on_select, "Auto-Play on Click");
-            ui.checkbox(&mut self.loop_playback, "Loop");
-            ui.label("Vol");
-            if ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.2).show_value(false)).changed() {
-                player.set_volume(self.volume);
-            }
-        });
-        ui.separator();
-
+        let tile = theme::tile();
+        let gap = theme::GAP;
+        let margin = |left, right| egui::Margin { left, right, top: 0, bottom: gap };
         if self.archive.is_none() {
-            ui.centered_and_justified(|ui| {
+            egui::CentralPanel::default().frame(tile.outer_margin(margin(gap, gap))).show(ui, |ui| {
+                theme::panel_rivets(ui);
                 ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.heading("Joobitz Sound Studio (BFSAR / BFWAR / BFWAV)");
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Native, instant playback & bulk voice replacement for NSMBU Deluxe — no browser, no blank trailing noise, full Ctrl+S / Ctrl+R / Ctrl+E / Space shortcuts.").color(tokens::MUTED));
-                    ui.add_space(16.0);
-                    if ui.button("Open Sound.bfsar...").clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Switch Sound Archive", &["bfsar"])
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.heading("No sound file open");
+                    theme::note(ui, "Open Sound.bfsar from the game's romfs/Sound folder.");
+                    ui.add_space(10.0);
+                    if theme::go_button(ui, true, "Open Sound.bfsar", 17.0).clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Switch sound archive", &["bfsar"])
                             .pick_file()
-                        {
-                            self.open_file(&p);
-                        }
+                    {
+                        self.open_file(&path, &ctx);
+                    }
+                    if !self.status_msg.is_empty() {
+                        ui.add_space(8.0);
+                        theme::note(ui, &self.status_msg);
                     }
                 });
             });
             return;
         }
 
-        // Character & Category Quick-Filter Bar!
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Search:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Filter labels (e.g. SE_VOC_WA, SE_VOC_MA, BGM)...")
-                    .desired_width(240.0),
-            );
-            if ui.small_button("Clear").clicked() {
-                self.search.clear();
+        if !ctx.egui_wants_keyboard_input() {
+            // Consumed, so a focused button doesn't take the key as a click too.
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+                self.toggle_play(player);
             }
-            ui.separator();
-            for (label, prefix) in [
-                ("All", ""),
-                ("Voices", "SE_VOC_"),
-                ("Mario", "SE_VOC_MA"),
-                ("Luigi", "SE_VOC_LU"),
-                ("Toad", "SE_VOC_KI"),
-                ("Toadette", "SE_VOC_KO"),
-                ("Peach", "SE_VOC_PE"),
-                ("Wario", "SE_VOC_WA"),
-                ("Yoshi", "SE_VOC_YS"),
-                ("BGM", "BGM_"),
-            ] {
-                let active = self.search.eq_ignore_ascii_case(prefix);
-                if ui.selectable_label(active, label).clicked() {
-                    self.search = prefix.to_string();
-                }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E))
+                && let Some(source) = self.clip.as_ref().map(|c| c.source)
+            {
+                self.export_source(source);
             }
-        });
-        ui.separator();
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::H))
+                && self.job.is_none()
+                && let Some(id) = self.replace_target()
+            {
+                self.replace_wave(id, player, &ctx);
+            }
+        }
 
-        // Split view: Left List | Right Waveform + Wave Details + Bulk Actions
-        let avail = ui.available_size();
-        ui.horizontal(|ui| {
-            // LEFT: Filterable sound or WARC list
-            ui.vertical(|ui| {
-                ui.set_width((avail.x * 0.36).clamp(260.0, 420.0));
-                ui.set_min_height(avail.y - 28.0);
-
-                match self.browse_mode {
-                    SoundBrowseMode::Sounds => self.show_sound_list(ui, player),
-                    SoundBrowseMode::WaveArchives => self.show_warc_list(ui, player),
+        egui::Panel::left("sound_list_panel")
+            .default_size(370.0)
+            .size_range(320.0..=600.0)
+            .show_separator_line(false)
+            .frame(tile.outer_margin(margin(gap, 0)))
+            .show(ui, |ui| {
+                theme::panel_rivets(ui);
+                let archive = self.archive.as_ref().unwrap();
+                let count = match self.mode {
+                    BrowseMode::Sounds => archive.sounds.len(),
+                    BrowseMode::WaveArchives => archive.wave_archives.len(),
+                };
+                theme::panel_title(ui, "Sounds", &count.to_string(), None);
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    for (mode, name) in
+                        [(BrowseMode::Sounds, "Sounds"), (BrowseMode::WaveArchives, "Wave Archives")]
+                    {
+                        if theme::toggle(ui, &mut (self.mode == mode), name).clicked() && self.mode != mode {
+                            self.mode = mode;
+                            self.search.clear();
+                        }
+                    }
+                });
+                ui.add_space(5.0);
+                theme::search(ui, &mut self.search, "Find by name");
+                match self.mode {
+                    BrowseMode::Sounds => self.show_sound_list(ui),
+                    BrowseMode::WaveArchives => self.show_wave_archive_list(ui),
                 }
             });
-
-            ui.separator();
-
-            // RIGHT: Player, Waveform, Big Export/Replace Buttons, Wave list in WARC
-            ui.vertical(|ui| {
-                ui.set_min_height(avail.y - 28.0);
-                self.show_detail_pane(ui, player);
+        egui::Panel::right("sound_waves_panel")
+            .default_size(330.0)
+            .size_range(290.0..=520.0)
+            .show_separator_line(false)
+            .frame(tile.outer_margin(margin(0, gap)))
+            .show(ui, |ui| {
+                theme::panel_rivets(ui);
+                self.show_waves(ui, player);
             });
-        });
-
-        ui.separator();
-        ui.label(RichText::new(&self.status_msg).small().color(tokens::MUTED));
+        egui::CentralPanel::default().frame(tile.outer_margin(margin(gap, gap)).fill(tokens::viewport())).show(
+            ui,
+            |ui| {
+                self.show_job(ui);
+                self.show_player(ui, player);
+            },
+        );
     }
 
-    fn show_sound_list(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
-        let q = self.search.to_lowercase();
-        let filtered: Vec<(usize, String, SoundKind, Vec<(u32, usize)>)> = {
-            let arch = self.archive.as_ref().unwrap();
-            arch.sounds
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    (q.is_empty() || s.label.to_lowercase().contains(&q))
-                        && self.kind_filter.map(|k| s.kind == k).unwrap_or(true)
-                })
-                .map(|(i, s)| (i, s.label.clone(), s.kind, s.wave_refs.clone()))
-                .collect()
-        };
-
+    fn show_sound_list(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} matching sounds", filtered.len())).small().color(tokens::MUTED));
-            if ui.small_button("Check All").clicked() {
-                for (i, _, _, _) in &filtered {
-                    self.checked_sounds.insert(*i);
-                }
-            }
-            if ui.small_button("Uncheck").clicked() {
-                self.checked_sounds.clear();
-            }
-            if !self.checked_sounds.is_empty() || !filtered.is_empty() {
-                if ui.small_button("Bulk Export WAVs...").clicked() {
-                    let targets: Vec<(usize, String, Vec<(u32, usize)>)> = if !self.checked_sounds.is_empty() {
-                        filtered
-                            .iter()
-                            .filter(|(i, _, _, _)| self.checked_sounds.contains(i))
-                            .map(|(i, l, _, w)| (*i, l.clone(), w.clone()))
-                            .collect()
-                    } else {
-                        filtered
-                            .iter()
-                            .map(|(i, l, _, w)| (*i, l.clone(), w.clone()))
-                            .collect()
-                    };
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.bulk_export_sounds(&targets, &dir);
+            let selected = self.category.as_ref().map_or("All categories", |c| c.name.as_str()).to_string();
+            egui::ComboBox::from_id_salt("sound_category")
+                .selected_text(selected)
+                                .height(420.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.category, None, "All categories");
+                    for category in &self.categories {
+                        let text = format!("{} ({})", category.name, category.count);
+                        ui.selectable_value(&mut self.category, Some(category.clone()), text);
                     }
-                }
-            }
+                });
+            let kinds = [
+                (None, "All types"),
+                (Some(SoundKind::Sequence), "Sequences"),
+                (Some(SoundKind::Wave), "Wave sounds"),
+                (Some(SoundKind::Stream), "Streams"),
+            ];
+            egui::ComboBox::from_id_salt("sound_kind")
+                .selected_text(kinds.iter().find(|k| k.0 == self.kind_filter).map_or("", |k| k.1))
+                .show_ui(ui, |ui| {
+                    for (kind, name) in kinds {
+                        ui.selectable_value(&mut self.kind_filter, kind, name);
+                    }
+                });
         });
 
-        let mut clicked: Option<(usize, Vec<(u32, usize)>)> = None;
-        egui::ScrollArea::vertical().id_salt("bfsar_sound_list").show_rows(
+        let query = self.search.to_lowercase();
+        let sounds = &self.archive.as_ref().unwrap().sounds;
+        let listed: Vec<usize> = (0..sounds.len())
+            .filter(|&i| {
+                let sound = &sounds[i];
+                (query.is_empty() || sound.label.to_lowercase().contains(&query))
+                    && self.kind_filter.is_none_or(|k| sound.kind == k)
+                    && self.category.as_ref().is_none_or(|c| c.matches(&sound.label))
+            })
+            .collect();
+
+        ui.horizontal(|ui| {
+            let mut all = !listed.is_empty() && listed.iter().all(|i| self.checked.contains(i));
+            if ui.checkbox(&mut all, "").on_hover_text("Check or uncheck every sound listed").changed() {
+                if all {
+                    self.checked.extend(&listed);
+                } else {
+                    self.checked.retain(|i| !listed.contains(i));
+                }
+            }
+            let mut text = if listed.len() == 1 { "1 sound".into() } else { format!("{} sounds", listed.len()) };
+            if !self.checked.is_empty() {
+                text += &format!(", {} checked", self.checked.len());
+            }
+            ui.label(RichText::new(text).color(tokens::muted()));
+        });
+
+        let mut clicked = None;
+        let row_height = ui.spacing().interact_size.y;
+        let list = egui::ScrollArea::vertical().id_salt("sound_list").auto_shrink(false);
+        list.max_height(ui.available_height() - FOOTER).show_rows(
             ui,
-            22.0,
-            filtered.len(),
+            row_height,
+            listed.len(),
             |ui, range| {
-                for idx in range {
-                    let (si, ref label, kind, ref wrefs) = filtered[idx];
+                for &i in &listed[range] {
+                    let sound = &self.archive.as_ref().unwrap().sounds[i];
                     ui.horizontal(|ui| {
-                        let mut chk = self.checked_sounds.contains(&si);
-                        if ui.checkbox(&mut chk, "").changed() {
-                            if chk {
-                                self.checked_sounds.insert(si);
+                        let mut checked = self.checked.contains(&i);
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                self.checked.insert(i);
                             } else {
-                                self.checked_sounds.remove(&si);
+                                self.checked.remove(&i);
                             }
                         }
-                        let sel = self.selected_sound == Some(si);
-                        let tag_col = match kind {
-                            SoundKind::Sequence => tokens::ACCENT,
-                            SoundKind::Wave => tokens::SUCCESS,
-                            SoundKind::Stream => tokens::WARNING,
-                            SoundKind::Unknown(_) => tokens::MUTED,
-                        };
-                        ui.label(RichText::new(kind.label()).size(10.5).color(tag_col));
-                        if ui.selectable_label(sel, label).clicked() {
-                            clicked = Some((si, wrefs.clone()));
+                        let selected = self.selection == Some(Selection::Sound(i));
+                        if list_row(ui, selected, &sound.label, sound.kind.label()) {
+                            clicked = Some(i);
                         }
                     });
                 }
             },
         );
-
-        if let Some((si, wrefs)) = clicked {
-            self.selected_sound = Some(si);
-            if let Some(&(fid, wi)) = wrefs.first() {
-                self.load_wave(fid, wi, player, self.auto_play_on_select);
-            }
+        let total = self.archive.as_ref().unwrap().sounds.len();
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let mut targets: Vec<usize> = self.checked.iter().copied().collect();
+            targets.sort_unstable();
+            let label = if targets.is_empty() {
+                targets = listed.clone();
+                if targets.len() == total { "Export All".into() } else { format!("Export Listed ({})", targets.len()) }
+            } else {
+                format!("Export Checked ({})", targets.len())
+            };
+            ui.add_enabled_ui(self.job.is_none() && !targets.is_empty(), |ui| {
+                theme::outline_widgets(ui);
+                ui.menu_button(label, |ui| {
+                    for (name, raw, hint) in [
+                        ("As heard in the game...", false, "One WAV per sound, with its pitch, volume and layers."),
+                        (
+                            "The waves they are made of...",
+                            true,
+                            "The original recordings, named so Replace From Folder can read them back.",
+                        ),
+                    ] {
+                        if ui.button(name).on_hover_text(hint).clicked() {
+                            ui.close();
+                            if let Some(folder) = pick_folder() {
+                                let targets = targets.clone();
+                                self.start_job(
+                                    "Exporting sounds".into(),
+                                    targets.len(),
+                                    &ctx,
+                                    move |mut archive, progress| {
+                                        export_sounds(&mut archive, &targets, raw, &folder, progress)
+                                    },
+                                );
+                            }
+                        }
+                    }
+                });
+                self.replace_folder_button(ui);
+            });
+        });
+        if let Some(i) = clicked {
+            self.select(Selection::Sound(i), None, self.auto_play, &ctx);
         }
     }
 
-    fn show_warc_list(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
-        let q = self.search.to_lowercase();
-        let wars: Vec<(usize, String, u32, u32)> = {
-            let arch = self.archive.as_ref().unwrap();
-            arch.wave_archives
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| q.is_empty() || w.label.to_lowercase().contains(&q))
-                .map(|(i, w)| (i, w.label.clone(), w.file_id, w.wave_count))
-                .collect()
-        };
-
-        ui.label(RichText::new(format!("{} wave archives", wars.len())).small().color(tokens::MUTED));
-
-        let mut pick_war: Option<(usize, u32)> = None;
-        egui::ScrollArea::vertical().id_salt("bfsar_warc_list").show_rows(
+    fn show_wave_archive_list(&mut self, ui: &mut egui::Ui) {
+        let query = self.search.to_lowercase();
+        let archive = self.archive.as_ref().unwrap();
+        let listed: Vec<(usize, String, u32)> = archive
+            .wave_archives
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i, archive_name(archive, i), w.wave_count))
+            .filter(|(_, name, _)| query.is_empty() || name.to_lowercase().contains(&query))
+            .collect();
+        let mut clicked = None;
+        let row_height = ui.spacing().interact_size.y;
+        let list = egui::ScrollArea::vertical().id_salt("wave_archive_list").auto_shrink(false);
+        list.max_height(ui.available_height() - FOOTER).show_rows(
             ui,
-            22.0,
-            wars.len(),
+            row_height,
+            listed.len(),
             |ui, range| {
-                for idx in range {
-                    let (wi, ref label, fid, cnt) = wars[idx];
-                    let sel = self.selected_war_idx == Some(wi);
-                    if ui
-                        .selectable_label(sel, format!("{label}  (file {fid}, {cnt} waves)"))
-                        .clicked()
-                    {
-                        pick_war = Some((wi, fid));
+                for (i, name, count) in &listed[range] {
+                    let selected = self.selection == Some(Selection::WaveArchive(*i));
+                    let waves = match count {
+                        // Most archives don't say.
+                        0 => String::new(),
+                        1 => "1 wave".into(),
+                        n => format!("{n} waves"),
+                    };
+                    if list_row(ui, selected, name, &waves) {
+                        clicked = Some(*i);
                     }
                 }
             },
         );
-
-        if let Some((wi, fid)) = pick_war {
-            self.selected_war_idx = Some(wi);
-            self.selected_wave_in_war = 0;
-            self.load_wave(fid, 0, player, self.auto_play_on_select);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.add_enabled_ui(self.job.is_none(), |ui| self.replace_folder_button(ui));
+        });
+        if let Some(i) = clicked {
+            self.select(Selection::WaveArchive(i), None, false, &ui.ctx().clone());
         }
     }
 
-    fn show_detail_pane(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
-        // Header for active sound or WARC
-        let mut sound_wrefs: Vec<(u32, usize)> = Vec::new();
-        if let Some(si) = self.selected_sound {
-            if let Some(s) = self.archive.as_ref().and_then(|a| a.sounds.get(si)) {
-                ui.horizontal(|ui| {
-                    ui.heading(&s.label);
-                    theme::pill_badge(ui, s.kind.label(), tokens::ACCENT);
-                    ui.label(RichText::new(format!("file {} · vol {}", s.file_id, s.volume)).color(tokens::MUTED));
-                });
-                sound_wrefs = s.wave_refs.clone();
-            }
-        } else if let Some(wi) = self.selected_war_idx {
-            if let Some(w) = self.archive.as_ref().and_then(|a| a.wave_archives.get(wi)) {
-                ui.horizontal(|ui| {
-                    ui.heading(&w.label);
-                    theme::pill_badge(ui, "BFWAR", tokens::SUCCESS);
-                    ui.label(RichText::new(format!("file {}", w.file_id)).color(tokens::MUTED));
-                });
+    fn replace_folder_button(&mut self, ui: &mut egui::Ui) {
+        let hint = "Replaces waves with the WAV or BFWAV files in a folder. Files are matched by name: \
+                    the names exported waves get, or the name of a sound made of a single wave.";
+        if theme::button(ui, "Replace From Folder...").on_hover_text(hint).clicked()
+            && let Some(folder) = pick_folder()
+        {
+            match sound_files_in(&folder) {
+                Ok(files) if files.is_empty() => {
+                    self.status_msg = format!("No WAV or BFWAV files in {}", folder.display());
+                }
+                Ok(files) => {
+                    let total = files.len();
+                    self.start_job("Replacing waves".into(), total, &ui.ctx().clone(), move |archive, progress| {
+                        replace_from_files(archive, &files, progress)
+                    });
+                }
+                Err(e) => self.status_msg = format!("Couldn't read {}: {e:#}", folder.display()),
             }
         }
+    }
 
-        // Big, unmistakable transport + Export WAV + Replace WAV controls!
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let has_wav = self.current_wave.is_some();
-            let play_label = if player.is_playing() { "Stop (Space)" } else { "Play (Space)" };
-            if ui.add_enabled(has_wav, egui::Button::new(RichText::new(play_label).strong())).clicked() {
-                if player.is_playing() {
-                    player.stop();
-                } else if let Some(ref wav) = self.current_wave {
-                    let (pcm, ch, sr) = wav.to_interleaved_f32();
-                    player.set_volume(self.volume);
-                    player.play_pcm(pcm, ch, sr, self.loop_playback || wav.looping);
-                }
-            }
-            if ui.add_enabled(has_wav, egui::Button::new(RichText::new("Export WAV (Ctrl+E)").strong())).clicked() {
-                self.export_current_wav();
-            }
-            if ui.add_enabled(has_wav, egui::Button::new(RichText::new("Replace WAV (Ctrl+R)").strong())).clicked() {
-                self.replace_current_wav(player);
-            }
-            if let Some((fid, _)) = self.current_wave_key {
-                if ui.button("Export Entire WARC...").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        if let Some(ref mut arch) = self.archive {
-                            match arch.bulk_export_war_waves(fid, &format!("warc_{fid}"), &dir) {
-                                Ok(n) => self.status_msg = format!("Exported {n} WAVs -> {}", dir.display()),
-                                Err(e) => self.status_msg = format!("Bulk export failed: {e:#}"),
-                            }
-                        }
+    fn show_job(&mut self, ui: &mut egui::Ui) {
+        let frame = theme::tile().inner_margin(8).outer_margin(egui::Margin { bottom: 6, ..egui::Margin::ZERO });
+        if let Some(job) = &self.job {
+            let done = job.progress.done.load(Relaxed);
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&job.title);
+                    if theme::button(ui, "Cancel").clicked() {
+                        job.progress.cancel.store(true, Relaxed);
                     }
-                }
-                if ui.button("Bulk Replace WARC from Folder...").clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        self.bulk_replace_war_from_folder(fid, &dir);
-                    }
-                }
-            }
-        });
-
-        // Wave metadata & shared-usage badge
-        if let (Some(wav), Some((fid, wi))) = (&self.current_wave, self.current_wave_key) {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "WARC file {} #{}  ·  {:.3} s  ·  {} Hz  ·  {} ch  ·  {} samples  ·  {}",
-                    fid,
-                    wi,
-                    wav.duration_seconds(),
-                    wav.sample_rate,
-                    wav.channels.len(),
-                    wav.sample_count,
-                    if wav.looping { format!("Loops @ {}", wav.loop_start) } else { "One-shot".into() }
-                ));
-            });
-            if let Some(users) = self.archive.as_ref().and_then(|a| a.wave_usage.get(&(fid, wi))) {
-                if users.len() > 1 {
-                    ui.label(
-                        RichText::new(format!("Shared by {} sounds in this BFSAR", users.len()))
-                            .small()
-                            .color(tokens::WARNING),
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / job.total.max(1) as f32)
+                            .text(format!("{done} of {}", job.total)),
                     );
+                });
+            });
+            ui.add_space(6.0);
+        }
+        let mut close = false;
+        if let Some(report) = &self.report {
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = theme::button(ui, "Close").clicked();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(&report.summary).truncate());
+                        });
+                    });
+                });
+                let skipped: usize = report.problems.values().map(Vec::len).sum();
+                if skipped > 0 {
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("{skipped} left out")).color(tokens::warning()),
+                    )
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                            for (reason, names) in &report.problems {
+                                ui.label(format!("{} because {reason}:", names.len()));
+                                ui.label(RichText::new(names.join(", ")).small().color(tokens::muted()));
+                            }
+                        });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if close {
+            self.report = None;
+        }
+    }
+
+    /// The middle: what is playing, as blocks to click on, and how to play it.
+    fn show_player(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
+        let area = ui.available_rect_before_wrap();
+        let center = egui::Align2::CENTER_CENTER;
+        let Some(selection) = self.selection else {
+            theme::outlined_text(ui.painter(), area.center(), "Pick a sound on the left to hear it", 22.0);
+            return;
+        };
+        let archive = self.archive.as_ref().unwrap();
+        let (title, kind) = match selection {
+            Selection::Sound(i) => {
+                let sound = &archive.sounds[i];
+                let kind = match sound.kind {
+                    SoundKind::Sequence => "Sequence",
+                    SoundKind::Wave => "Wave sound",
+                    SoundKind::Stream => "Stream",
+                    SoundKind::Unknown(_) => "Unknown type",
+                };
+                (sound.label.clone(), format!("{kind}, volume {}", sound.volume))
+            }
+            Selection::WaveArchive(i) => (archive_name(archive, i), "Wave archive".to_string()),
+        };
+        let title = match self.clip.as_ref().map(|c| c.source) {
+            Some(Source::Wave(id)) => wave_name(archive, id),
+            _ => title,
+        };
+        let height = (area.height() * 0.45).clamp(110.0, 300.0);
+        let top = area.top() + ((area.height() - height - 220.0) * 0.5).max(4.0);
+        // Long names are drawn smaller rather than cut.
+        let size = (area.width() / (title.len().max(1) as f32 * 0.66)).clamp(13.0, 28.0);
+        theme::outlined_text(ui.painter(), Pos2::new(area.center().x, top + 20.0), &title, size);
+        let (facts, color) = if let Some(error) = &self.clip_error {
+            (error.clone(), tokens::warning())
+        } else if let Some(loaded) = &self.clip {
+            let looping = if loaded.clip.looping.is_some() { ", loops" } else { "" };
+            (format!("{kind}, {:.2} s{looping}", loaded.clip.seconds()), tokens::text())
+        } else if self.loading.is_some() {
+            ("Loading...".into(), tokens::text())
+        } else if matches!(selection, Selection::WaveArchive(_)) {
+            ("Pick a wave on the right to hear it".into(), tokens::text())
+        } else {
+            ("Nothing to play".into(), tokens::text())
+        };
+        let font = egui::FontId::proportional(14.5);
+        let galley = ui.painter().layout(facts, font, color, area.width() - 60.0);
+        let pill = egui::Rect::from_center_size(Pos2::new(area.center().x, top + 56.0), galley.size() + Vec2::new(24.0, 6.0));
+        let line = Stroke::new(2.5, tokens::line());
+        ui.painter().rect(pill, 9.0, tokens::tile(), line, egui::StrokeKind::Inside);
+        ui.painter().galley(center.align_size_within_rect(galley.size(), pill).min, galley, color);
+
+        let blocks = egui::Rect::from_min_size(
+            Pos2::new(area.left() + 14.0, top + 82.0),
+            Vec2::new(area.width() - 28.0, height),
+        );
+        self.show_blocks(ui, blocks, player);
+
+        let controls = egui::Rect::from_min_max(Pos2::new(area.left(), blocks.bottom() + 16.0), area.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
+            ui.vertical_centered(|ui| {
+                let label = if player.is_playing() { "Stop" } else { "Play" };
+                let ready = self.clip.is_some();
+                if theme::go_button(ui, ready, label, 22.0).on_hover_text("Space").clicked() {
+                    self.toggle_play(player);
+                }
+                ui.add_space(12.0);
+                let size = Vec2::new(360.0_f32.min(area.width()), 38.0);
+                ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    theme::toggle(ui, &mut self.auto_play, "Play on Click");
+                    if theme::toggle(ui, &mut self.repeat, "Repeat").changed() {
+                        player.set_repeat(self.repeat);
+                    }
+                    ui.add_space(4.0);
+                    ui.label("Volume");
+                    ui.spacing_mut().slider_width = (ui.available_width() - 12.0).max(40.0);
+                    if ui.add(egui::Slider::new(&mut self.volume, 0.0..=1.0).show_value(false)).changed() {
+                        player.set_volume(self.volume);
+                    }
+                });
+            });
+        });
+    }
+
+    /// The waveform as stacks of blocks on the ground. Those already heard are coins' yellow.
+    fn show_blocks(&mut self, ui: &mut egui::Ui, rect: egui::Rect, player: &mut AudioPlayer) {
+        const GROUND: f32 = 26.0;
+        const STEP: Vec2 = Vec2::new(15.0, 19.0);
+        let response = ui.interact(rect, ui.scope_id().with("blocks"), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let ground = egui::Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - GROUND), rect.max);
+        let columns = ((rect.width() / STEP.x) as usize).max(1);
+        let rows = ((rect.height() - GROUND) / STEP.y).floor().max(1.0);
+        let left = rect.center().x - columns as f32 * STEP.x * 0.5;
+        let playing = player.is_playing();
+        if let Some(loaded) = &self.clip {
+            let heard = if playing { player.progress() } else { 0.0 };
+            let line = Stroke::new(2.0, tokens::line());
+            let peaks = &loaded.peaks;
+            for column in 0..columns {
+                let range = column * peaks.len() / columns..((column + 1) * peaks.len()).div_ceil(columns);
+                let peak = peaks[range].iter().fold(0f32, |most, &(lo, hi)| most.max(-lo).max(hi));
+                // Quiet parts are still a row, so the length of the sound shows.
+                let count = (peak.min(1.0).powf(0.75) * rows).round().max(1.0) as usize;
+                let fill = if playing && column as f32 / columns as f32 <= heard {
+                    tokens::COIN
+                } else if theme::look().dark {
+                    egui::Color32::from_rgb(0xC9, 0xD5, 0xDB)
+                } else {
+                    egui::Color32::WHITE
+                };
+                for row in 0..count {
+                    let corner = Pos2::new(left + column as f32 * STEP.x, ground.top() + 1.0 - (row + 1) as f32 * STEP.y);
+                    let block = egui::Rect::from_min_size(corner, STEP).shrink(0.5);
+                    painter.rect(block, 3.5, fill, line, egui::StrokeKind::Inside);
                 }
             }
-        }
-
-        // Waveform visualization with live playhead
-        ui.add_space(8.0);
-        let wf_height = 130.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(200.0), wf_height), Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 6.0, tokens::BASE);
-        painter.rect_stroke(rect, 6.0, Stroke::new(1.0, tokens::LINE), egui::StrokeKind::Inside);
-
-        let mid_y = rect.center().y;
-        painter.line_segment(
-            [Pos2::new(rect.left(), mid_y), Pos2::new(rect.right(), mid_y)],
-            Stroke::new(1.0, tokens::LINE),
-        );
-
-        if !self.waveform_peaks.is_empty() {
-            let n = self.waveform_peaks.len() as f32;
-            let half_h = rect.height() * 0.45;
-            for (i, &(mn, mx)) in self.waveform_peaks.iter().enumerate() {
-                let x = rect.left() + (i as f32 + 0.5) / n * rect.width();
-                let y0 = mid_y - mx * half_h;
-                let y1 = mid_y - mn * half_h;
-                painter.line_segment([Pos2::new(x, y0), Pos2::new(x, y1)], Stroke::new(1.5, tokens::ACCENT));
-            }
-            if player.is_playing() {
-                let px = rect.left() + player.progress() * rect.width();
-                painter.line_segment(
-                    [Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())],
-                    Stroke::new(2.0, tokens::WARNING),
-                );
-                ui.ctx().request_repaint();
+            super::course::ground(&painter, ground);
+            if let Some((start, end)) = loaded.clip.looping {
+                // The part that repeats, marked in the ground below it.
+                let at = |frame: usize| {
+                    left + frame as f32 / loaded.clip.frames().max(1) as f32 * columns as f32 * STEP.x
+                };
+                let y = ground.bottom() - 9.0;
+                painter.hline(at(start) + 4.0..=at(end) - 4.0, y, Stroke::new(4.0, tokens::COIN));
             }
         } else {
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Select a sound or wave archive entry to preview waveform",
-                egui::FontId::proportional(13.0),
-                tokens::MUTED,
-            );
+            super::course::ground(&painter, ground);
+        }
+        if (response.clicked() || response.dragged())
+            && let Some(pos) = response.interact_pointer_pos()
+            && self.clip.is_some()
+        {
+            if !playing {
+                self.play(player);
+            }
+            player.seek(((pos.x - left) / (columns as f32 * STEP.x)).clamp(0.0, 1.0));
+        }
+        response.on_hover_text("Click to listen from there");
+    }
+
+    /// The panel on the right: the waves of what is selected, and the one that is loaded.
+    fn show_waves(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
+        let ctx = ui.ctx().clone();
+        let Some(selection) = self.selection else {
+            theme::panel_title(ui, "Waves", "", None);
+            ui.vertical_centered(|ui| theme::note(ui, "The recordings a sound is made of show here."));
+            return;
+        };
+        theme::panel_title(ui, "Waves", &self.rows.len().to_string(), None);
+        let source = self.clip.as_ref().map(|c| c.source);
+        let archive = self.archive.as_ref().unwrap();
+        let mut load = None;
+        if let Selection::Sound(i) = selection {
+            let whole = theme::Row {
+                name: "As heard in the game",
+                selected: matches!(source, Some(Source::Sound(_))),
+                ..Default::default()
+            };
+            if whole.show(ui).on_hover_text("The whole sound, with its pitch, volume and layers").clicked() {
+                load = Some(Source::Sound(i));
+            }
         }
 
-        // Wave picker inside the active WARC so the user can step through EVERY wave cleanly!
-        let active_war_fid = self
-            .current_wave_key
-            .map(|(fid, _)| fid)
-            .or_else(|| sound_wrefs.first().map(|&(fid, _)| fid))
-            .or_else(|| {
-                self.selected_war_idx
-                    .and_then(|wi| self.archive.as_ref().and_then(|a| a.wave_archives.get(wi)))
-                    .map(|w| w.file_id)
-            });
+        let target = self.replace_target();
+        let details = 218.0;
+        let list = egui::ScrollArea::vertical().id_salt("wave_rows").auto_shrink(false);
+        list.max_height((ui.available_height() - details).max(60.0)).show_rows(
+            ui,
+            theme::CONTROL,
+            self.rows.len(),
+            |ui, range| {
+                for row in &self.rows[range] {
+                    let note = match &row.info {
+                        Ok(info) => format!("{:.2} s", info.seconds),
+                        Err(_) => "Can't be read".into(),
+                    };
+                    let name = wave_name(archive, row.id);
+                    let selected = source == Some(Source::Wave(row.id));
+                    let entry = theme::Row { name: &name, note: &note, selected, ..Default::default() };
+                    if entry.show(ui).clicked() {
+                        load = Some(Source::Wave(row.id));
+                    }
+                }
+            },
+        );
 
-        if let Some(fid) = active_war_fid {
-            let wave_count = self
-                .archive
-                .as_mut()
-                .and_then(|a| a.get_war(fid).ok())
-                .map(|w| w.waves.len())
-                .unwrap_or(0);
-            if wave_count > 0 {
-                ui.add_space(10.0);
-                theme::section_heading(ui, &format!("Waves in WARC (file {fid}) — {wave_count} waves"));
-                let mut pick_w: Option<usize> = None;
-                egui::ScrollArea::vertical().id_salt("warc_waves_scroll").show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for wi in 0..wave_count {
-                            let active = self.current_wave_key == Some((fid, wi));
-                            if ui.selectable_label(active, format!("#{wi:03}")).clicked() {
-                                pick_w = Some(wi);
-                            }
+        // Of the wave that is loaded, or the only one.
+        if let Some(row) = target.and_then(|id| self.rows.iter().find(|r| r.id == id)) {
+            theme::section_heading(ui, "Details");
+            let fact = |ui: &mut egui::Ui, name: &str, value: &str, color: egui::Color32| {
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 23.0), Sense::hover());
+                let font = egui::FontId::proportional(14.5);
+                let (left, right) = (rect.left_center() + Vec2::X * 10.0, rect.right_center() - Vec2::X * 10.0);
+                let painter = ui.painter();
+                painter.text(left, egui::Align2::LEFT_CENTER, name, font.clone(), tokens::text());
+                painter.text(right, egui::Align2::RIGHT_CENTER, value, font, color);
+                response
+            };
+            ui.spacing_mut().item_spacing.y = 1.0;
+            match &row.info {
+                Ok(info) => {
+                    fact(ui, "Rate", &format!("{} Hz", info.sample_rate), tokens::muted());
+                    let channels = if info.channels == 1 { "Mono" } else { "Stereo" };
+                    let looping = if info.looping { ", loops" } else { "" };
+                    fact(ui, "Channels", &format!("{channels}{looping}"), tokens::muted());
+                }
+                Err(e) => {
+                    ui.label(RichText::new(e).color(tokens::error()));
+                }
+            }
+            if self.usage_result.is_none() {
+                let users = self.usage.get(&row.id).map_or(&[][..], Vec::as_slice);
+                let used = match users.len() {
+                    0 => "Nothing".into(),
+                    1 => "1 sound".into(),
+                    n => format!("{n} sounds"),
+                };
+                let color = if users.len() > 1 { tokens::warning() } else { tokens::muted() };
+                let response = fact(ui, "Used by", &used, color);
+                if !users.is_empty() {
+                    response.on_hover_ui(|ui| {
+                        ui.label("Replacing this wave changes:");
+                        for &i in users.iter().take(20) {
+                            ui.label(&archive.sounds[i].label);
+                        }
+                        if users.len() > 20 {
+                            ui.label(format!("and {} more", users.len() - 20));
                         }
                     });
+                }
+            }
+        }
+
+        let idle = self.job.is_none();
+        let mut replace = false;
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                replace = theme::button_enabled(ui, idle && target.is_some(), "Replace WAV...")
+                    .on_hover_text("Ctrl+H")
+                    .on_disabled_hover_text("Pick the wave to replace in the list above.")
+                    .clicked();
+                if theme::button_enabled(ui, source.is_some(), "Export WAV...").on_hover_text("Ctrl+E").clicked()
+                    && let Some(source) = source
+                {
+                    self.export_source(source);
+                }
+            });
+            if let Selection::WaveArchive(war) = selection {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    if theme::button_enabled(ui, idle && !self.rows.is_empty(), "Export All Waves...").clicked()
+                        && let Some(folder) = pick_folder()
+                    {
+                        self.start_job("Exporting waves".into(), self.rows.len(), &ctx, move |mut archive, progress| {
+                            export_waves(&mut archive, war, &folder, progress)
+                        });
+                    }
                 });
-                if let Some(wi) = pick_w {
-                    self.selected_wave_in_war = wi;
-                    self.load_wave(fid, wi, player, self.auto_play_on_select);
-                }
             }
-        }
-    }
+        });
 
-    fn bulk_export_sounds(&mut self, targets: &[(usize, String, Vec<(u32, usize)>)], out_dir: &Path) {
-        let Some(ref mut arch) = self.archive else { return };
-        let _ = std::fs::create_dir_all(out_dir);
-        let mut count = 0usize;
-        let mut exported_war_waves: HashSet<(u32, usize)> = HashSet::new();
-        for (_, label, wrefs) in targets {
-            for &(fid, wi) in wrefs {
-                if exported_war_waves.insert((fid, wi)) {
-                    if let Ok(wav) = arch.decode_wave(fid, wi) {
-                        let safe: String = label
-                            .chars()
-                            .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
-                            .collect();
-                        let fname = format!("{safe}__warc{fid}_w{wi:03}.wav");
-                        if std::fs::write(out_dir.join(fname), wav.to_wav_bytes()).is_ok() {
-                            count += 1;
-                        }
-                    }
-                }
-            }
+        match load {
+            Some(Source::Wave(id)) => self.load_wave(id, player),
+            Some(Source::Sound(_)) => self.select(selection, None, true, &ctx),
+            None => {}
         }
-        self.status_msg = format!("Bulk exported {count} unique WAVs -> {}", out_dir.display());
-    }
-
-    fn bulk_replace_war_from_folder(&mut self, war_file_id: u32, dir: &Path) {
-        let Some(ref mut arch) = self.archive else { return };
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut replaced = 0usize;
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            if ext != "wav" && ext != "bfwav" {
-                continue;
-            }
-            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-            // Match `_wNNN` or trailing digits for wave index
-            let wave_idx = stem
-                .rsplit("_w")
-                .next()
-                .and_then(|s| s.parse::<usize>().ok())
-                .or_else(|| stem.parse::<usize>().ok());
-            if let Some(wi) = wave_idx {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    let res = if ext == "bfwav" {
-                        arch.replace_wave_raw(war_file_id, wi, bytes)
-                    } else {
-                        arch.replace_wave_from_wav(war_file_id, wi, &bytes, None)
-                    };
-                    if res.is_ok() {
-                        replaced += 1;
-                    }
-                }
-            }
+        if replace && let Some(id) = target {
+            self.replace_wave(id, player, &ctx);
         }
-        self.status_msg = format!(
-            "Bulk replaced {replaced} wave(s) in WARC file {war_file_id} (press Ctrl+S to save)"
-        );
     }
 }
 
-fn compute_waveform_peaks(wav: &BfwavFile, bins: usize) -> Vec<(f32, f32)> {
-    let Some(ch) = wav.channels.first() else {
-        return Vec::new();
-    };
-    if ch.is_empty() || bins == 0 {
-        return Vec::new();
+/// Room below a list for its buttons.
+const FOOTER: f32 = 46.0;
+
+/// A full-width list row with a note at its right edge. Returns whether it was clicked.
+fn list_row(ui: &mut egui::Ui, selected: bool, name: &str, note: &str) -> bool {
+    theme::Row { name, note, selected, ..Default::default() }.show(ui).clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn categories_come_from_the_labels() {
+        let labels = ["SE_VOC_MA_JUMP"; 6].into_iter().chain(["SE_VOC_KO2_JUMP"; 5]).chain(["STRM_BGM_X"]);
+        let found = find_categories(labels);
+        let names: Vec<_> = found.iter().map(|c| (c.name.as_str(), c.count)).collect();
+        assert_eq!(
+            names,
+            [("Music (BGM)", 1), ("Voices (VOC)", 11), ("Voice: Mario (MA)", 6), ("Voice: Toad 2 (KO2)", 5)]
+        );
+        assert!(found[0].matches("STRM_BGM_X") && !found[2].matches("SE_VOC_MAP_X"));
     }
-    let step = (ch.len() as f32 / bins as f32).max(1.0);
-    let mut out = Vec::with_capacity(bins);
-    for b in 0..bins {
-        let s = (b as f32 * step) as usize;
-        let e = (((b + 1) as f32 * step) as usize).min(ch.len()).max(s + 1);
-        let mut mn = 0.0f32;
-        let mut mx = 0.0f32;
-        for &v in &ch[s..e.min(ch.len())] {
-            let f = v as f32 / 32768.0;
-            if f < mn {
-                mn = f;
-            }
-            if f > mx {
-                mx = f;
-            }
-        }
-        out.push((mn, mx));
+
+    /// Needs the game's sound archive: set `JOOBITZ_BFSAR` and run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn exports_and_replaces_in_bulk() {
+        let path = std::env::var("JOOBITZ_BFSAR").expect("JOOBITZ_BFSAR");
+        let mut archive = BfsarArchive::open(&path).unwrap();
+        let folder = std::env::temp_dir().join(format!("joobitz_sound_test_{}", std::process::id()));
+        let (heard, raw) = (folder.join("heard"), folder.join("raw"));
+        std::fs::create_dir_all(&heard).unwrap();
+        std::fs::create_dir_all(&raw).unwrap();
+        let sounds: Vec<usize> =
+            (0..archive.sounds.len()).filter(|&i| archive.sounds[i].label.starts_with("SE_VOC_LEM_")).collect();
+        let count = |dir: &Path| sound_files_in(dir).unwrap().len();
+
+        let report = export_sounds(&mut archive, &sounds, false, &heard, &Progress::default());
+        println!("{} {:?}", report.summary, report.problems);
+        let skipped: usize = report.problems.values().map(Vec::len).sum();
+        assert_eq!(count(&heard) + skipped, sounds.len());
+        assert!(count(&heard) > sounds.len() / 2);
+
+        let report = export_sounds(&mut archive, &sounds, true, &raw, &Progress::default());
+        println!("{} {:?}", report.summary, report.problems);
+        assert!(count(&raw) > 0 && report.problems.is_empty());
+
+        let files = sound_files_in(&raw).unwrap();
+        let report = replace_from_files(archive.clone(), &files, &Progress::default());
+        println!("{} {:?}", report.summary, report.problems);
+        assert!(report.problems.is_empty());
+        assert!(report.archive.unwrap().is_dirty() && !archive.is_dirty());
+
+        let files = sound_files_in(&heard).unwrap();
+        let report = replace_from_files(archive, &files, &Progress::default());
+        println!("by sound name: {} {:?}", report.summary, report.problems);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
-    out
 }

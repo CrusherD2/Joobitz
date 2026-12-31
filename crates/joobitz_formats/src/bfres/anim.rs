@@ -2,7 +2,7 @@
 
 use super::{
     AnimCurve, BoneAnim, BoneRotation, BoneVisAnim, CurveInterpolation, CurveWrap, MaterialAnim,
-    RotationMode, ScaleMode, SkeletalAnim, Skeleton,
+    RotationMode, SkeletalAnim, Skeleton,
 };
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use std::collections::HashMap;
@@ -211,7 +211,7 @@ pub fn evaluate_skeletal_anim(
 
         if let Some(ba) = by_name.get(bone.name.as_str()) {
             rot_mode = anim.rotation_mode;
-            ssc = ba.segment_scale_compensate || anim.scale_mode == ScaleMode::Maya;
+            ssc = ba.segment_scale_compensate;
             if let Some(bs) = ba.base.scale {
                 s = bs;
             }

@@ -1,10 +1,9 @@
-//! Right-hand Inspector panels for Shapes (with editable Skin Count!), Wii_UBER Materials & Shaders,
-//! Skeleton Bones, Embedded BNTX Textures, FSKA/FMAA/FBVS Animations, and BFSHA Shader Archives.
+//! What the properties panel shows for each kind of thing. The panel itself shows its name.
 
 use crate::theme::{self, tokens};
-use egui::{Color32, RichText};
+use egui::RichText;
 use joobitz_formats::bfres::{
-    BoneRotation, BoneVisAnim, CurveInterpolation, Material, MaterialAnim, ParamValue,
+    BoneRotation, BoneVisAnim, CurveInterpolation, MaterialAnim, ParamValue,
     RenderInfo, RenderInfoValue, RotationMode, ScaleMode, SkeletalAnim, WrapMode,
     anim::make_step_bool_curve,
 };
@@ -55,71 +54,38 @@ pub fn show_shape_inspector(
     let Some(model) = pkg.bfres.models.get_mut(model_idx) else { return };
     let Some(shape) = model.shapes.get(shape_idx).cloned() else { return };
 
-    theme::section_heading(ui, &format!("Shape: {}", shape.name));
+    act.dirty |= name_row(ui, &mut model.shapes[shape_idx].name);
 
-    let mut name = shape.name.clone();
-    ui.horizontal(|ui| {
-        ui.label("Name:");
-        if ui.text_edit_singleline(&mut name).changed() {
-            model.shapes[shape_idx].name = name;
-            act.dirty = true;
-        }
-    });
-
-    // Material assignment dropdown
     let mat_names: Vec<String> = model.materials.iter().map(|m| m.name.clone()).collect();
-    let mut cur_mat = shape.material_index.min(mat_names.len().saturating_sub(1));
-    ui.horizontal(|ui| {
-        ui.label("Material:");
-        egui::ComboBox::from_id_salt("shape_mat_combo")
-            .selected_text(mat_names.get(cur_mat).map(|s| s.as_str()).unwrap_or("<none>"))
-            .show_ui(ui, |ui| {
-                for (i, mn) in mat_names.iter().enumerate() {
-                    if ui.selectable_value(&mut cur_mat, i, mn).changed() {
-                        model.shapes[shape_idx].material_index = cur_mat;
-                        act.dirty = true;
-                        act.reupload_model = true;
-                    }
-                }
-            });
-    });
-
-    // Bone attachment dropdown
+    if let Some(i) = pick_row(ui, 1, "Material", shape.material_index, &mat_names) {
+        model.shapes[shape_idx].material_index = i;
+        act.dirty = true;
+        act.reupload_model = true;
+    }
     let bone_names: Vec<String> = model.skeleton.bones.iter().map(|b| b.name.clone()).collect();
-    let mut cur_bone = shape.bone_index.min(bone_names.len().saturating_sub(1));
-    ui.horizontal(|ui| {
-        ui.label("Attach Bone:");
-        egui::ComboBox::from_id_salt("shape_bone_combo")
-            .selected_text(bone_names.get(cur_bone).map(|s| s.as_str()).unwrap_or("<none>"))
-            .show_ui(ui, |ui| {
-                for (i, bn) in bone_names.iter().enumerate() {
-                    if ui.selectable_value(&mut cur_bone, i, bn).changed() {
-                        model.shapes[shape_idx].bone_index = cur_bone;
-                        act.dirty = true;
-                        act.reupload_model = true;
-                    }
-                }
-            });
-    });
+    if let Some(i) = pick_row(ui, 2, "Attached to", shape.bone_index, &bone_names) {
+        model.shapes[shape_idx].bone_index = i;
+        act.dirty = true;
+        act.reupload_model = true;
+    }
 
-    // EDITABLE SKIN COUNT (0..=4) — Solves Switch-Toolbox's skin_count=1 lock!
-    ui.add_space(6.0);
-    theme::section_heading(ui, "Skinning & Vertex Limit");
-    let mut sc = shape.skin_count as i32;
-    ui.horizontal(|ui| {
-        ui.label("Skin Count (max weights/vert):");
-        if ui.add(egui::DragValue::new(&mut sc).range(0..=4)).changed() {
-            let new_sc = sc.clamp(0, 4) as u8;
-            model.shapes[shape_idx].skin_count = new_sc;
-            let vbi = model.shapes[shape_idx].vertex_buffer_index;
-            if let Some(vb) = model.vertex_buffers.get_mut(vbi) {
-                vb.set_skin_count(new_sc);
-            }
-            act.dirty = true;
-            act.reupload_model = true;
-            act.status = Some(format!("Updated '{}' Skin Count -> {new_sc}", model.shapes[shape_idx].name));
+    theme::section_heading(ui, "Skinning");
+    let mut skin_count = [shape.skin_count];
+    if field_row(ui, 0, "Skin count", |ui| {
+        ui.add_sized(value_size(ui), egui::DragValue::new(&mut skin_count[0]).range(0..=4))
+            .on_hover_text("The most bones that can move one vertex")
+            .changed()
+    }) {
+        let [new_sc] = skin_count;
+        model.shapes[shape_idx].skin_count = new_sc;
+        let vbi = model.shapes[shape_idx].vertex_buffer_index;
+        if let Some(vb) = model.vertex_buffers.get_mut(vbi) {
+            vb.set_skin_count(new_sc);
         }
-    });
+        act.dirty = true;
+        act.reupload_model = true;
+        act.status = Some(format!("The skin count of {} is now {new_sc}", model.shapes[shape_idx].name));
+    }
 
     // Check compatibility with BFSHA `gsys_weight`
     if let (Some(bfsha), Some(mat)) = (&pkg.bfsha, model.materials.get(shape.material_index)) {
@@ -127,14 +93,10 @@ pub fn show_shape_inspector(
             if let Some(sm) = bfsha.find_model(&sa.model) {
                 let supported = sm.supported_skin_counts();
                 let ok = supported.contains(&model.shapes[shape_idx].skin_count);
-                let col = if ok { tokens::SUCCESS } else { tokens::WARNING };
+                let col = if ok { tokens::success() } else { tokens::warning() };
+                let supported: Vec<String> = supported.iter().map(|n| n.to_string()).collect();
                 ui.label(
-                    RichText::new(format!(
-                        "Shader '{}' supports gsys_weight: {:?}",
-                        sm.name, supported
-                    ))
-                    .small()
-                    .color(col),
+                    RichText::new(format!("Its shader works with {}.", supported.join(", "))).size(13.5).color(col),
                 );
             }
         }
@@ -142,18 +104,16 @@ pub fn show_shape_inspector(
 
     // Geometry summary
     if let Some(vb) = model.vertex_buffers.get(shape.vertex_buffer_index) {
-        ui.add_space(6.0);
-        theme::section_heading(ui, "Vertex Buffer & LODs");
-        ui.label(format!("Vertices: {}", vb.vertex_count));
-        ui.label(format!("LOD Levels: {}", shape.lods.len()));
-        if let Some(lod0) = shape.lods.first() {
-            ui.label(format!("LOD 0 Indices: {} ({:?})", lod0.indices.len(), lod0.primitive));
+        theme::section_heading(ui, "Geometry");
+        text_row(ui, 0, "Vertices", vb.vertex_count);
+        text_row(ui, 1, "Levels of detail", shape.lods.len());
+        if let Some(lod) = shape.lods.first() {
+            text_row(ui, 2, "Indices", format!("{} ({:?})", lod.indices.len(), lod.primitive));
         }
-        ui.label(format!("Skin Bone Palette Entries: {}", shape.skin_bone_indices.len()));
-        ui.add_space(4.0);
-        ui.label(RichText::new("Attributes:").small().color(tokens::MUTED));
-        for a in &vb.attributes {
-            ui.label(RichText::new(format!("  {}  ({:?})", a.name, a.format)).monospace().size(11.5));
+        text_row(ui, 3, "Bones used", shape.skin_bone_indices.len());
+        theme::section_heading(ui, "Vertex attributes");
+        for (i, a) in vb.attributes.iter().enumerate() {
+            text_row(ui, i, &a.name, format!("{:?}", a.format));
         }
     }
 }
@@ -186,131 +146,90 @@ pub fn show_material_inspector(
         return;
     }
 
-    // Material Actions Row (Add / Duplicate / Delete!)
-    ui.horizontal(|ui| {
-        if ui.button("+ Duplicate Material").clicked() {
-            let new_name = format!("{}_copy", model.materials[mat_idx].name);
-            let dup = model.materials[mat_idx].duplicate_as(new_name.clone());
-            model.materials.push(dup);
-            act.dirty = true;
-            act.status = Some(format!("Added material '{new_name}'"));
-        }
-        if model.materials.len() > 1 && ui.button("Delete").clicked() {
-            let removed = model.materials.remove(mat_idx).name;
-            for s in &mut model.shapes {
-                if s.material_index == mat_idx {
-                    s.material_index = 0;
-                } else if s.material_index > mat_idx {
-                    s.material_index -= 1;
-                }
-            }
-            act.dirty = true;
-            act.reupload_model = true;
-            act.status = Some(format!("Deleted material '{removed}'"));
-            return;
-        }
-    });
-
     let mat = &mut model.materials[mat_idx];
-    theme::section_heading(ui, &format!("Material: {}", mat.name));
-
+    act.dirty |= name_row(ui, &mut mat.name);
+    act.dirty |= check_row(ui, 1, "Visible", &mut mat.visible);
+    ui.add_space(6.0);
+    let current = match mat.render_info_str("gsys_render_state_mode") {
+        Some("mask") => 1,
+        Some("translucent") => 2,
+        _ => 0,
+    };
     ui.horizontal(|ui| {
-        ui.label("Name:");
-        if ui.text_edit_singleline(&mut mat.name).changed() {
-            act.dirty = true;
-        }
-        if ui.checkbox(&mut mat.visible, "Visible").changed() {
-            act.dirty = true;
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (i, (name, hint)) in [
+            ("Opaque", "Solid everywhere"),
+            ("Cutout", "Every pixel is either solid or gone, as on eyelashes"),
+            ("See-through", "Blends with what is behind it"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if theme::toggle(ui, &mut (i == current), name).on_hover_text(hint).clicked() {
+                match i {
+                    0 => mat.apply_opaque_preset(),
+                    1 => mat.apply_alpha_mask_preset(0.5),
+                    _ => mat.apply_translucent_preset(),
+                }
+                act.dirty = true;
+                act.status = Some(format!("{} is now {}", mat.name, name.to_lowercase()));
+            }
         }
     });
-
-    // One-Click NSMBU DX Render State / Alpha Presets!
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Alpha Preset:");
-        if ui.button("Opaque").clicked() {
-            mat.apply_opaque_preset();
-            act.dirty = true;
-            act.status = Some(format!("Set '{}' to Opaque", mat.name));
-        }
-        if ui.button("Alpha Mask (Eyelash)").clicked() {
-            mat.apply_alpha_mask_preset(0.5);
-            act.dirty = true;
-            act.status = Some(format!("Set '{}' to Alpha Mask (gequal 0.5)", mat.name));
-        }
-        if ui.button("Translucent").clicked() {
-            mat.apply_translucent_preset();
-            act.dirty = true;
-            act.status = Some(format!("Set '{}' to Translucent", mat.name));
-        }
-    });
 
     // ---- Shader Assign & Options (EDITABLE!) ----
-    ui.add_space(6.0);
-    theme::section_heading(ui, "Wii_UBER Shader Assign & Options");
+    theme::section_heading(ui, "Shader");
     if let Some(ref mut sa) = mat.shader_assign {
-        ui.horizontal(|ui| {
-            ui.label("Archive:");
-            if ui.text_edit_singleline(&mut sa.archive).changed() {
+        act.dirty |= edit_row(ui, 0, "Archive", &mut sa.archive);
+        if bfsha_models.is_empty() {
+            act.dirty |= edit_row(ui, 1, "Shader", &mut sa.model);
+        } else {
+            let now = bfsha_models.iter().position(|m| *m == sa.model);
+            if let Some(i) = pick_row(ui, 1, "Shader", now.unwrap_or(usize::MAX), &bfsha_models) {
+                sa.model = bfsha_models[i].clone();
                 act.dirty = true;
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Shader Model:");
-            if !bfsha_models.is_empty() {
-                egui::ComboBox::from_id_salt("mat_shader_model_combo")
-                    .selected_text(&sa.model)
-                    .show_ui(ui, |ui| {
-                        for sm in &bfsha_models {
-                            if ui.selectable_value(&mut sa.model, sm.clone(), sm).changed() {
-                                act.dirty = true;
-                            }
-                        }
-                    });
-            } else if ui.text_edit_singleline(&mut sa.model).changed() {
-                act.dirty = true;
-            }
-        });
+        }
 
         let active_sm = bfsha_clone
             .as_ref()
             .and_then(|b| b.find_model(&sa.model));
 
-        egui::CollapsingHeader::new(format!("Shader Options ({})", sa.options.len()))
-            .default_open(true)
-            .show(ui, |ui| {
+        theme::group(ui, format!("Shader options ({})", sa.options.len()), true, |ui| {
                 let mut remove_idx = None;
                 for (oi, (k, v)) in sa.options.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(k.as_str()).monospace().size(11.5));
-                        // If BFSHA knows valid choices for this option, render a dropdown!
-                        let choices = active_sm.and_then(|sm| {
-                            sm.static_options
-                                .iter()
-                                .chain(sm.dynamic_options.iter())
-                                .find(|o| o.name == *k)
-                                .map(|o| &o.choices)
-                        });
-                        if let Some(ch) = choices {
-                            if !ch.is_empty() {
-                                egui::ComboBox::from_id_salt(("sh_opt", oi))
-                                    .selected_text(v.as_str())
-                                    .show_ui(ui, |ui| {
-                                        for c in ch {
-                                            if ui.selectable_value(v, c.clone(), c).changed() {
-                                                act.dirty = true;
-                                            }
-                                        }
-                                    });
-                            } else if ui.text_edit_singleline(v).changed() {
-                                act.dirty = true;
+                    // The BFSHA lists the values an option can have.
+                    let choices = active_sm.and_then(|sm| {
+                        sm.static_options
+                            .iter()
+                            .chain(sm.dynamic_options.iter())
+                            .find(|o| o.name == *k)
+                            .map(|o| &o.choices)
+                            .filter(|c| !c.is_empty())
+                    });
+                    act.dirty |= field_row(ui, oi, k, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("x").on_hover_text("Remove this option").clicked() {
+                                remove_idx = Some(oi);
                             }
-                        } else if ui.text_edit_singleline(v).changed() {
-                            act.dirty = true;
-                        }
-                        if ui.small_button("x").clicked() {
-                            remove_idx = Some(oi);
-                        }
+                            let width = ui.available_width();
+                            let Some(choices) = choices else {
+                                return ui.add(egui::TextEdit::singleline(v).desired_width(width)).changed();
+                            };
+                            let mut changed = false;
+                            egui::ComboBox::from_id_salt(("sh_opt", oi))
+                                .width(width)
+                                .selected_text(v.as_str())
+                                .show_ui(ui, |ui| {
+                                    for c in choices {
+                                        changed |= ui.selectable_value(v, c.clone(), c).changed();
+                                    }
+                                });
+                            changed
+                        })
+                        .inner
                     });
                 }
                 if let Some(ri) = remove_idx {
@@ -318,9 +237,9 @@ pub fn show_material_inspector(
                     act.dirty = true;
                 }
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(new_opt_key).hint_text("option key").desired_width(120.0));
-                    ui.add(egui::TextEdit::singleline(new_opt_val).hint_text("value").desired_width(60.0));
-                    if ui.small_button("+ Add").clicked() && !new_opt_key.is_empty() {
+                    ui.add(egui::TextEdit::singleline(new_opt_key).hint_text("New option").desired_width(150.0));
+                    ui.add(egui::TextEdit::singleline(new_opt_val).hint_text("Value").desired_width(70.0));
+                    if ui.button("Add").clicked() && !new_opt_key.is_empty() {
                         sa.set_option(new_opt_key.clone(), new_opt_val.clone());
                         new_opt_key.clear();
                         new_opt_val.clear();
@@ -332,205 +251,93 @@ pub fn show_material_inspector(
 
     // ---- Texture Samplers ----
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(format!("Texture Samplers ({})", mat.samplers.len()))
-        .default_open(true)
-        .show(ui, |ui| {
+    theme::group(ui, format!("Textures ({})", mat.samplers.len()), true, |ui| {
             let n = mat.samplers.len().max(mat.texture_refs.len());
             for i in 0..n {
-                ui.group(|ui| {
-                    let sname = mat
-                        .samplers
-                        .get(i)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_else(|| "_a?".into());
-                    if i >= mat.texture_refs.len() {
-                        mat.texture_refs.resize(i + 1, String::new());
+                if i >= mat.texture_refs.len() {
+                    mat.texture_refs.resize(i + 1, String::new());
+                }
+                let slot = mat.samplers.get(i).map_or("_a?", |s| s.name.as_str()).to_owned();
+                let texture = &mut mat.texture_refs[i];
+                ui.horizontal(|ui| {
+                    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(56.0), egui::Sense::hover());
+                    let thumb = tex_thumbs.get(texture);
+                    theme::thumbnail(ui.painter(), rect.shrink(1.0), thumb.map(egui::TextureHandle::id));
+                    if thumb.is_some() {
+                        response.on_hover_text(texture.as_str());
                     }
-                    let cur_tex_name = mat.texture_refs[i].clone();
-                    ui.horizontal(|ui| {
-                        // Show decoded texture thumbnail right next to the sampler slot (_a0, _a1, _a2, ...)
-                        let thumb_sz = egui::Vec2::splat(40.0);
-                        if let Some(th) = tex_thumbs.get(&cur_tex_name) {
-                            ui.add(
-                                egui::Image::new(th)
-                                    .fit_to_exact_size(thumb_sz)
-                                    .corner_radius(egui::CornerRadius::same(4)),
-                            )
-                            .on_hover_text(&cur_tex_name);
-                        } else {
-                            let (r, _) = ui.allocate_exact_size(thumb_sz, egui::Sense::hover());
-                            ui.painter().rect_filled(r, 4.0, tokens::BASE);
-                            ui.painter().rect_stroke(
-                                r,
-                                4.0,
-                                egui::Stroke::new(1.0, tokens::LINE),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(sname).strong().color(tokens::ACCENT));
-                                let tref = &mut mat.texture_refs[i];
-                                egui::ComboBox::from_id_salt(("tex_ref_combo", i))
-                                    .selected_text(if tref.is_empty() { "<none>" } else { tref.as_str() })
-                                    .show_ui(ui, |ui| {
-                                        for tn in &tex_names {
-                                            if ui.selectable_value(tref, tn.clone(), tn).changed() {
-                                                act.dirty = true;
-                                            }
-                                        }
-                                    });
-                            });
-                            if let Some(samp) = mat.samplers.get_mut(i) {
-                                ui.horizontal(|ui| {
-                                    ui.label("Wrap:");
-                                    for (lbl, w) in [("U", &mut samp.wrap_u), ("V", &mut samp.wrap_v)] {
-                                        egui::ComboBox::from_id_salt(("wrap", i, lbl))
-                                            .width(72.0)
-                                            .selected_text(format!("{w:?}"))
-                                            .show_ui(ui, |ui| {
-                                                for opt in [
-                                                    WrapMode::Repeat,
-                                                    WrapMode::Mirror,
-                                                    WrapMode::Clamp,
-                                                    WrapMode::Border,
-                                                ] {
-                                                    if ui.selectable_value(w, opt, format!("{opt:?}")).changed() {
-                                                        act.dirty = true;
-                                                    }
-                                                }
-                                            });
-                                    }
-                                    if ui.checkbox(&mut samp.filter_linear, "Linear").changed() {
-                                        act.dirty = true;
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&slot).font(theme::bold(14.5)));
+                            egui::ComboBox::from_id_salt(("tex_ref_combo", i))
+                                .width(ui.available_width())
+                                .truncate()
+                                .selected_text(if texture.is_empty() { "None" } else { texture.as_str() })
+                                .show_ui(ui, |ui| {
+                                    for name in &tex_names {
+                                        act.dirty |= ui.selectable_value(texture, name.clone(), name).changed();
                                     }
                                 });
+                        });
+                        let Some(sampler) = mat.samplers.get_mut(i) else { return };
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 90.0) * 0.5 - 6.0;
+                            for (axis, wrap) in [("U", &mut sampler.wrap_u), ("V", &mut sampler.wrap_v)] {
+                                egui::ComboBox::from_id_salt(("wrap", i, axis))
+                                    .width(width)
+                                    .truncate()
+                                    .selected_text(format!("{axis} {wrap:?}"))
+                                    .show_ui(ui, |ui| {
+                                        for mode in
+                                            [WrapMode::Repeat, WrapMode::Mirror, WrapMode::Clamp, WrapMode::Border]
+                                        {
+                                            act.dirty |=
+                                                ui.selectable_value(wrap, mode, format!("{mode:?}")).changed();
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("What shows past the edge of the texture");
                             }
+                            act.dirty |= ui
+                                .checkbox(&mut sampler.filter_linear, "Smooth")
+                                .on_hover_text("Blend between pixels")
+                                .changed();
                         });
                     });
                 });
+                ui.add_space(5.0);
             }
         });
 
     // ---- Shader Parameters (Live Colors, Sliders, TexSRT!) ----
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(format!("Shader Parameters ({})", mat.params.len()))
-        .default_open(true)
-        .show(ui, |ui| {
-            for p in &mut mat.params {
-                let is_color = p.name.contains("color") || p.name.contains("Color");
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&p.name).monospace().size(11.5));
-                    match &mut p.value {
-                        ParamValue::Float(v) => {
-                            if is_color && v.len() == 4 {
-                                let mut rgba = [v[0], v[1], v[2], v[3]];
-                                if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
-                                    v.copy_from_slice(&rgba);
-                                    act.dirty = true;
-                                }
-                            } else if is_color && v.len() == 3 {
-                                let mut rgb = [v[0], v[1], v[2]];
-                                if ui.color_edit_button_rgb(&mut rgb).changed() {
-                                    v.copy_from_slice(&rgb);
-                                    act.dirty = true;
-                                }
-                            } else {
-                                for x in v.iter_mut().take(4) {
-                                    if ui.add(egui::DragValue::new(x).speed(0.02)).changed() {
-                                        act.dirty = true;
-                                    }
-                                }
-                            }
-                        }
-                        ParamValue::Int(v) => {
-                            for x in v.iter_mut().take(4) {
-                                if ui.add(egui::DragValue::new(x)).changed() {
-                                    act.dirty = true;
-                                }
-                            }
-                        }
-                        ParamValue::UInt(v) => {
-                            for x in v.iter_mut().take(4) {
-                                if ui.add(egui::DragValue::new(x)).changed() {
-                                    act.dirty = true;
-                                }
-                            }
-                        }
-                        ParamValue::Bool(v) => {
-                            for x in v.iter_mut() {
-                                if ui.checkbox(x, "").changed() {
-                                    act.dirty = true;
-                                }
-                            }
-                        }
-                        ParamValue::TexSrt { values, .. }
-                        | ParamValue::TexSrtEx { values, .. } => {
-                            ui.label("S:");
-                            if ui.add(egui::DragValue::new(&mut values[0]).speed(0.02)).changed() {
-                                act.dirty = true;
-                            }
-                            if ui.add(egui::DragValue::new(&mut values[1]).speed(0.02)).changed() {
-                                act.dirty = true;
-                            }
-                            ui.label("T:");
-                            if ui.add(egui::DragValue::new(&mut values[3]).speed(0.02)).changed() {
-                                act.dirty = true;
-                            }
-                            if ui.add(egui::DragValue::new(&mut values[4]).speed(0.02)).changed() {
-                                act.dirty = true;
-                            }
-                        }
-                        ParamValue::Srt2d(a) => {
-                            for x in a.iter_mut() {
-                                if ui.add(egui::DragValue::new(x).speed(0.02)).changed() {
-                                    act.dirty = true;
-                                }
-                            }
-                        }
-                        ParamValue::Srt3d(a) => {
-                            ui.label(format!("Srt3d({:.2},{:.2},{:.2})", a[0], a[1], a[2]));
-                        }
-                    }
-                });
+    theme::group(ui, format!("Shader values ({})", mat.params.len()), true, |ui| {
+            for (i, p) in mat.params.iter_mut().enumerate() {
+                if param_rows(ui, i, &p.name, &mut p.value) {
+                    act.dirty = true;
+                }
             }
         });
 
     // ---- Render Infos ----
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(format!("Render Infos ({})", mat.render_infos.len()))
-        .default_open(false)
-        .show(ui, |ui| {
-            for ri in &mut mat.render_infos {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&ri.name).monospace().size(11.5));
-                    match &mut ri.value {
-                        RenderInfoValue::Int(v) => {
-                            for x in v.iter_mut() {
-                                if ui.add(egui::DragValue::new(x)).changed() {
-                                    act.dirty = true;
-                                }
-                            }
+    theme::group(ui, format!("Render infos ({})", mat.render_infos.len()), false, |ui| {
+            for (i, ri) in mat.render_infos.iter_mut().enumerate() {
+                act.dirty |= field_row(ui, i, &ri.name, |ui| match &mut ri.value {
+                    RenderInfoValue::Int(v) => number_cells(ui, v, 1.0),
+                    RenderInfoValue::Float(v) => number_cells(ui, v, 0.05),
+                    RenderInfoValue::String(v) => {
+                        let mut changed = false;
+                        let width = cell_width(ui, v.len().max(1));
+                        for s in v.iter_mut() {
+                            changed |= ui.add(egui::TextEdit::singleline(s).desired_width(width)).changed();
                         }
-                        RenderInfoValue::Float(v) => {
-                            for x in v.iter_mut() {
-                                if ui.add(egui::DragValue::new(x).speed(0.05)).changed() {
-                                    act.dirty = true;
-                                }
-                            }
-                        }
-                        RenderInfoValue::String(v) => {
-                            for s in v.iter_mut() {
-                                if ui.text_edit_singleline(s).changed() {
-                                    act.dirty = true;
-                                }
-                            }
-                        }
+                        changed
                     }
                 });
             }
-            if ui.small_button("+ Add RenderInfo (gsys_alpha_test_value)").clicked() {
+            if ui.button("Add gsys_alpha_test_value").clicked() {
                 mat.render_infos.push(RenderInfo {
                     name: "gsys_alpha_test_value".into(),
                     value: RenderInfoValue::Float(vec![0.5]),
@@ -538,6 +345,32 @@ pub fn show_material_inspector(
                 act.dirty = true;
             }
         });
+
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        if theme::button(ui, "Duplicate").clicked() {
+            let name = format!("{}_copy", model.materials[mat_idx].name);
+            let copy = model.materials[mat_idx].duplicate_as(name.clone());
+            model.materials.push(copy);
+            act.dirty = true;
+            act.status = Some(format!("Added {name}"));
+        }
+        if theme::button_enabled(ui, model.materials.len() > 1, "Delete").clicked() {
+            let removed = model.materials.remove(mat_idx).name;
+            for s in &mut model.shapes {
+                if s.material_index == mat_idx {
+                    s.material_index = 0;
+                } else if s.material_index > mat_idx {
+                    s.material_index -= 1;
+                }
+            }
+            act.dirty = true;
+            act.reupload_model = true;
+            act.status = Some(format!("Deleted {removed}"));
+        }
+    });
+    ui.add_space(8.0);
 }
 
 pub fn show_bone_inspector(
@@ -558,70 +391,34 @@ pub fn show_bone_inspector(
         .unwrap_or_else(|| "<Root>".into());
     let Some(bone) = model.skeleton.bones.get_mut(bone_idx) else { return };
 
-    theme::section_heading(ui, &format!("Bone: {}", bone.name));
-    ui.horizontal(|ui| {
-        ui.label("Name:");
-        if ui.text_edit_singleline(&mut bone.name).changed() {
-            act.dirty = true;
-        }
-        if ui.checkbox(&mut bone.visible, "Visible").changed() {
-            act.dirty = true;
-        }
-    });
-    ui.label(RichText::new(format!("Parent: {parent_name}")).color(tokens::MUTED));
-    ui.label(
-        RichText::new(format!(
-            "Smooth Palette Index: {}  ·  Rigid Index: {}",
-            bone.smooth_matrix_index, bone.rigid_matrix_index
-        ))
-        .small()
-        .color(tokens::MUTED),
-    );
+    act.dirty |= name_row(ui, &mut bone.name);
+    text_row(ui, 1, "Parent", parent_name);
+    act.dirty |= check_row(ui, 0, "Visible", &mut bone.visible);
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label("Position:");
-        for c in 0..3 {
-            if ui.add(egui::DragValue::new(&mut bone.translation[c]).speed(0.05)).changed() {
-                act.dirty = true;
-            }
-        }
-    });
-    match &mut bone.rotation {
-        BoneRotation::Euler(e) => {
-            ui.horizontal(|ui| {
-                ui.label("Rot (deg):");
-                for c in 0..3 {
-                    let mut deg = e[c].to_degrees();
-                    if ui.add(egui::DragValue::new(&mut deg).speed(0.5)).changed() {
-                        e[c] = deg.to_radians();
-                        act.dirty = true;
-                    }
+    theme::section_heading(ui, "Rest pose");
+    act.dirty |= field_row(ui, 0, "Position", |ui| number_cells(ui, &mut bone.translation[..3], 0.05));
+    act.dirty |= match &mut bone.rotation {
+        BoneRotation::Euler(angles) => field_row(ui, 1, "Rotation", |ui| {
+            let mut degrees = [0, 1, 2].map(|i| angles[i].to_degrees());
+            let before = degrees;
+            let changed = number_cells(ui, &mut degrees, 0.5);
+            for i in 0..3 {
+                if degrees[i] != before[i] {
+                    angles[i] = degrees[i].to_radians();
                 }
-            });
-        }
-        BoneRotation::Quaternion(q) => {
-            ui.horizontal(|ui| {
-                ui.label("Quat:");
-                for c in 0..4 {
-                    if ui.add(egui::DragValue::new(&mut q[c]).speed(0.01)).changed() {
-                        act.dirty = true;
-                    }
-                }
-            });
-        }
-    }
-    ui.horizontal(|ui| {
-        ui.label("Scale:");
-        for c in 0..3 {
-            if ui.add(egui::DragValue::new(&mut bone.scale[c]).speed(0.02)).changed() {
-                act.dirty = true;
             }
-        }
-    });
+            changed
+        }),
+        BoneRotation::Quaternion(q) => field_row(ui, 1, "Rotation", |ui| number_cells(ui, &mut q[..4], 0.01)),
+    };
+    act.dirty |= field_row(ui, 2, "Scale", |ui| number_cells(ui, &mut bone.scale[..3], 0.02));
+
+    theme::section_heading(ui, "Skinning");
+    text_row(ui, 0, "Smooth index", bone.smooth_matrix_index);
+    text_row(ui, 1, "Rigid index", bone.rigid_matrix_index);
 
     ui.add_space(10.0);
-    if ui.button("Open Skeleton Axis Fixer (Align to Vanilla Slot)...").clicked() {
+    if theme::button(ui, "Fix Skeleton Axes...").clicked() {
         act.open_skeleton_fixer = true;
     }
 }
@@ -637,52 +434,52 @@ pub fn show_texture_inspector(
         return;
     }
     let tex = &mut bntx.textures[tex_idx];
-    theme::section_heading(ui, &format!("Texture: {}", tex.name));
+    if let Some(handle) = preview_handle {
+        let size = handle.size_vec2();
+        let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 230.0), egui::Sense::hover());
+        let area = area.shrink2(egui::vec2(4.0, 2.0));
+        ui.painter().rect_filled(area, theme::RADIUS, egui::Color32::from_rgb(0x62, 0x68, 0x7A));
+        let room = area.shrink(6.0).size();
+        let fitted = size * (room.x / size.x.max(1.0)).min(room.y / size.y.max(1.0));
+        egui::Image::new(handle).paint_at(ui, egui::Rect::from_center_size(area.center(), fitted));
+        let line = egui::Stroke::new(2.5, tokens::line());
+        ui.painter().rect_stroke(area, theme::RADIUS, line, egui::StrokeKind::Inside);
+        ui.add_space(6.0);
+    }
 
-    ui.horizontal(|ui| {
-        ui.label("Name:");
-        if ui.text_edit_singleline(&mut tex.name).changed() {
-            act.dirty = true;
-            act.reupload_textures = true;
+    if name_row(ui, &mut tex.name) {
+        act.dirty = true;
+        act.reupload_textures = true;
+    }
+    text_row(ui, 1, "Size", format!("{} x {}", tex.width, tex.height));
+    text_row(ui, 0, "Mipmaps", tex.mip_count);
+    let formats = BntxFormat::EDITABLE_FORMATS;
+    let labels: Vec<String> = formats.iter().map(|f| f.label().to_string()).collect();
+    let now = formats.iter().position(|&f| f == tex.format);
+    let picked = field_row(ui, 1, "Format", |ui| {
+        let current = tex.format.label().to_string();
+        combo(ui, "Format", now.unwrap_or(usize::MAX), &current, &labels)
+    });
+    if let Some(i) = picked {
+        let converted = tex
+            .decode_rgba8()
+            .and_then(|rgba| BntxTexture::from_rgba8(tex.name.clone(), &rgba, formats[i], tex.mip_count > 1));
+        match converted {
+            Ok(new) => {
+                *tex = new;
+                act.dirty = true;
+                act.reupload_textures = true;
+                act.status = Some(format!("{} is now {}", tex.name, labels[i]));
+            }
+            Err(e) => act.status = Some(format!("Couldn't convert {}: {e:#}", tex.name)),
         }
-    });
-    ui.label(
-        RichText::new(format!(
-            "{} x {}  ·  {} mip(s)  ·  {}",
-            tex.width,
-            tex.height,
-            tex.mip_count,
-            tex.format.label()
-        ))
-        .color(tokens::MUTED),
-    );
-
-    // Format converter dropdown!
-    let mut cur_fmt = tex.format;
-    ui.horizontal(|ui| {
-        ui.label("Switch Format:");
-        egui::ComboBox::from_id_salt("bntx_fmt_combo")
-            .selected_text(cur_fmt.label())
-            .show_ui(ui, |ui| {
-                for &f in BntxFormat::EDITABLE_FORMATS {
-                    if ui.selectable_value(&mut cur_fmt, f, f.label()).changed() {
-                        if let Ok(rgba) = tex.decode_rgba8() {
-                            if let Ok(reenc) = BntxTexture::from_rgba8(tex.name.clone(), &rgba, cur_fmt, tex.mip_count > 1) {
-                                *tex = reenc;
-                                act.dirty = true;
-                                act.reupload_textures = true;
-                                act.status = Some(format!("Converted '{}' -> {}", tex.name, cur_fmt.label()));
-                            }
-                        }
-                    }
-                }
-            });
-    });
+    }
 
     let mut do_delete = false;
-    ui.add_space(6.0);
+    ui.add_space(10.0);
     ui.horizontal(|ui| {
-        if ui.button("Replace Image...").clicked() {
+        ui.add_space(4.0);
+        if theme::button(ui, "Replace...").clicked() {
             if let Some(p) = rfd::FileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "tga", "bmp", "webp"])
                 .pick_file()
@@ -700,7 +497,7 @@ pub fn show_texture_inspector(
                 }
             }
         }
-        if ui.button("Export PNG...").clicked() {
+        if theme::button(ui, "Export PNG...").clicked() {
             if let Some(p) = rfd::FileDialog::new()
                 .set_file_name(format!("{}.png", tex.name))
                 .add_filter("PNG Image", &["png"])
@@ -712,7 +509,7 @@ pub fn show_texture_inspector(
                 }
             }
         }
-        if ui.button("Delete").clicked() {
+        if theme::button(ui, "Delete").clicked() {
             do_delete = true;
         }
     });
@@ -724,15 +521,17 @@ pub fn show_texture_inspector(
         return;
     }
 
+    ui.add_space(5.0);
     ui.horizontal(|ui| {
-        if ui.small_button("Resize 0.5x").clicked() && tex.width >= 8 && tex.height >= 8 {
+        ui.add_space(4.0);
+        if theme::button(ui, "Half Size").clicked() && tex.width >= 8 && tex.height >= 8 {
             if let Ok(r) = tex.resized(tex.width / 2, tex.height / 2) {
                 *tex = r;
                 act.dirty = true;
                 act.reupload_textures = true;
             }
         }
-        if ui.small_button("Resize 2x").clicked() && tex.width <= 1024 && tex.height <= 1024 {
+        if theme::button(ui, "Double Size").clicked() && tex.width <= 1024 && tex.height <= 1024 {
             if let Ok(r) = tex.resized(tex.width * 2, tex.height * 2) {
                 *tex = r;
                 act.dirty = true;
@@ -740,14 +539,6 @@ pub fn show_texture_inspector(
             }
         }
     });
-
-    if let Some(handle) = preview_handle {
-        ui.add_space(8.0);
-        let avail = ui.available_width().clamp(120.0, 320.0);
-        let sz = handle.size_vec2();
-        let aspect = (sz.y / sz.x.max(1.0)).clamp(0.25, 4.0);
-        ui.image((handle.id(), egui::vec2(avail, (avail * aspect).min(320.0))));
-    }
 }
 
 pub fn show_skeletal_anim_inspector(
@@ -755,55 +546,24 @@ pub fn show_skeletal_anim_inspector(
     anim: &mut SkeletalAnim,
     act: &mut InspectorActions,
 ) {
-    theme::section_heading(ui, &format!("Skeletal Anim (FSKA): {}", anim.name));
-    ui.horizontal(|ui| {
-        ui.label("Name:");
-        if ui.text_edit_singleline(&mut anim.name).changed() {
-            act.dirty = true;
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Frame Count:");
-        let mut fc = anim.frame_count as i32;
-        if ui.add(egui::DragValue::new(&mut fc).range(1..=100000)).changed() {
-            anim.frame_count = fc.max(1) as u32;
-            act.dirty = true;
-        }
-        if ui.checkbox(&mut anim.looping, "Loop").changed() {
-            act.dirty = true;
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Rotation:");
-        egui::ComboBox::from_id_salt("ska_rot_mode")
-            .selected_text(format!("{:?}", anim.rotation_mode))
-            .show_ui(ui, |ui| {
-                for m in [RotationMode::Euler, RotationMode::Quaternion] {
-                    if ui.selectable_value(&mut anim.rotation_mode, m, format!("{m:?}")).changed() {
-                        act.dirty = true;
-                    }
-                }
-            });
-        ui.label("Scale:");
-        egui::ComboBox::from_id_salt("ska_scale_mode")
-            .selected_text(format!("{:?}", anim.scale_mode))
-            .show_ui(ui, |ui| {
-                for m in [ScaleMode::Maya, ScaleMode::Standard, ScaleMode::Softimage, ScaleMode::None] {
-                    if ui.selectable_value(&mut anim.scale_mode, m, format!("{m:?}")).changed() {
-                        act.dirty = true;
-                    }
-                }
-            });
-    });
-    ui.label(
-        RichText::new(format!(
-            "Animated Bones: {}  ·  Total Curves: {}",
-            anim.bones.len(),
-            anim.bones.iter().map(|b| b.curves.len()).sum::<usize>()
-        ))
-        .small()
-        .color(tokens::MUTED),
-    );
+    anim_rows(ui, &mut anim.name, &mut anim.frame_count, &mut anim.looping, act);
+    let rotations = [RotationMode::Euler, RotationMode::Quaternion];
+    let now = rotations.iter().position(|&m| m == anim.rotation_mode).unwrap_or(0);
+    if let Some(i) = pick_row(ui, 3, "Rotations", now, &rotations.map(|m| format!("{m:?}"))) {
+        anim.rotation_mode = rotations[i];
+        act.dirty = true;
+    }
+    let scales = [ScaleMode::Maya, ScaleMode::Standard, ScaleMode::Softimage, ScaleMode::None];
+    let now = scales.iter().position(|&m| m == anim.scale_mode).unwrap_or(0);
+    if let Some(i) = pick_row(ui, 4, "Scaling", now, &scales.map(|m| format!("{m:?}"))) {
+        anim.scale_mode = scales[i];
+        act.dirty = true;
+    }
+    theme::section_heading(ui, &format!("Moves {} bones", anim.bones.len()));
+    for (i, bone) in anim.bones.iter().enumerate() {
+        let keys: usize = bone.curves.iter().map(|c| c.frames.len()).sum();
+        text_row(ui, i, &bone.name, if keys == 1 { "1 key".into() } else { format!("{keys} keys") });
+    }
 }
 
 pub fn show_material_anim_inspector(
@@ -812,48 +572,22 @@ pub fn show_material_anim_inspector(
     current_frame: f32,
     act: &mut InspectorActions,
 ) {
-    theme::section_heading(ui, &format!("Material Anim (FMAA): {}", anim.name));
-    ui.horizontal(|ui| {
-        ui.label("Name:");
-        if ui.text_edit_singleline(&mut anim.name).changed() {
-            act.dirty = true;
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Frame Count:");
-        let mut fc = anim.frame_count as i32;
-        if ui.add(egui::DragValue::new(&mut fc).range(1..=100000)).changed() {
-            anim.frame_count = fc.max(1) as u32;
-            act.dirty = true;
-        }
-        if ui.checkbox(&mut anim.looping, "Loop").changed() {
-            act.dirty = true;
-        }
-    });
-    ui.label(RichText::new(format!("Kind: {:?} · Textures: {}", anim.kind, anim.texture_names.len())).small().color(tokens::MUTED));
-
+    anim_rows(ui, &mut anim.name, &mut anim.frame_count, &mut anim.looping, act);
+    text_row(ui, 3, "Changes", format!("{:?}", anim.kind));
+    if !anim.texture_names.is_empty() {
+        text_row(ui, 4, "Textures", anim.texture_names.len());
+    }
     for entry in &mut anim.entries {
-        ui.group(|ui| {
-            ui.label(RichText::new(&entry.material_name).strong());
-            if !entry.tex_patterns.is_empty() {
-                for tp in &entry.tex_patterns {
-                    ui.label(RichText::new(format!("  TexPattern sampler '{}' ({} keys)", tp.sampler_name, tp.curve.as_ref().map(|c| c.frames.len()).unwrap_or(0))).small());
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.label(format!("Vis @ frame {:.0}:", current_frame));
-                if ui.small_button("Key Visible").clicked() {
-                    insert_bool_key(&mut entry.visibility_curve, current_frame.round(), true);
-                    entry.visibility_base.get_or_insert(true);
-                    act.dirty = true;
-                }
-                if ui.small_button("Key Hidden").clicked() {
-                    insert_bool_key(&mut entry.visibility_curve, current_frame.round(), false);
-                    entry.visibility_base.get_or_insert(true);
-                    act.dirty = true;
-                }
-            });
-        });
+        theme::section_heading(ui, &entry.material_name);
+        for (i, pattern) in entry.tex_patterns.iter().enumerate() {
+            let keys = pattern.curve.as_ref().map_or(0, |c| c.frames.len());
+            text_row(ui, i, &format!("Texture {}", pattern.sampler_name), format!("{keys} keys"));
+        }
+        if let Some(visible) = key_row(ui, entry.tex_patterns.len(), "Visibility", current_frame) {
+            insert_bool_key(&mut entry.visibility_curve, current_frame.round(), visible);
+            entry.visibility_base.get_or_insert(true);
+            act.dirty = true;
+        }
     }
 }
 
@@ -863,37 +597,13 @@ pub fn show_bone_vis_inspector(
     current_frame: f32,
     act: &mut InspectorActions,
 ) {
-    theme::section_heading(ui, &format!("Bone Vis Anim (FBVS): {}", anim.name));
-    ui.horizontal(|ui| {
-        ui.label("Name:");
-        if ui.text_edit_singleline(&mut anim.name).changed() {
-            act.dirty = true;
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Frame Count:");
-        let mut fc = anim.frame_count as i32;
-        if ui.add(egui::DragValue::new(&mut fc).range(1..=100000)).changed() {
-            anim.frame_count = fc.max(1) as u32;
-            act.dirty = true;
-        }
-        if ui.checkbox(&mut anim.looping, "Loop").changed() {
-            act.dirty = true;
-        }
-    });
-
-    ui.add_space(4.0);
+    anim_rows(ui, &mut anim.name, &mut anim.frame_count, &mut anim.looping, act);
+    theme::section_heading(ui, "Bones");
     let mut pending_key: Option<(u32, bool)> = None;
-    for (idx, bname) in anim.bone_names.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(bname).monospace().size(12.0));
-            if ui.small_button("Show @ frame").clicked() {
-                pending_key = Some((idx as u32, true));
-            }
-            if ui.small_button("Hide @ frame").clicked() {
-                pending_key = Some((idx as u32, false));
-            }
-        });
+    for (i, bone) in anim.bone_names.iter().enumerate() {
+        if let Some(visible) = key_row(ui, i, bone, current_frame) {
+            pending_key = Some((i as u32, visible));
+        }
     }
     if let Some((idx, vis)) = pending_key {
         set_bone_vis_key(anim, idx, current_frame.round(), vis);
@@ -903,57 +613,41 @@ pub fn show_bone_vis_inspector(
 
 pub fn show_bfsha_inspector(ui: &mut egui::Ui, bfsha: &BfshaFile, model_idx: usize) {
     let Some(sm) = bfsha.shader_models.get(model_idx) else { return };
-    theme::section_heading(ui, &format!("BFSHA Shader Model: {}", sm.name));
-    ui.label(
-        RichText::new(format!(
-            "Archive: {} v{}.{}.{}  ·  Programs: {}",
-            bfsha.name, bfsha.version.0, bfsha.version.1, bfsha.version.2, sm.program_count
-        ))
-        .small()
-        .color(tokens::MUTED),
-    );
-    ui.label(
-        RichText::new(format!("Supported gsys_weight (Skin Count): {:?}", sm.supported_skin_counts()))
-            .color(tokens::SUCCESS),
-    );
-    let (has_at, has_rs) = sm.supports_alpha_modes();
-    ui.label(format!(
-        "Alpha Test Option: {}  ·  RenderState Option: {}",
-        if has_at { "Yes" } else { "No" },
-        if has_rs { "Yes" } else { "No" }
-    ));
+    let (major, minor, patch) = (bfsha.version.0, bfsha.version.1, bfsha.version.2);
+    text_row(ui, 0, "Archive", &bfsha.name);
+    text_row(ui, 1, "Version", format!("{major}.{minor}.{patch}"));
+    text_row(ui, 2, "Programs", sm.program_count);
+    let counts: Vec<String> = sm.supported_skin_counts().iter().map(|n| n.to_string()).collect();
+    text_row(ui, 3, "Skin counts", counts.join(", "));
+    let (cutout, render_state) = sm.supports_alpha_modes();
+    let yes = |b| if b { "Yes" } else { "No" };
+    text_row(ui, 4, "Alpha test", yes(cutout));
+    text_row(ui, 5, "Render states", yes(render_state));
 
-    egui::CollapsingHeader::new(format!("Static Options ({})", sm.static_options.len()))
-        .default_open(true)
-        .show(ui, |ui| {
-            for o in &sm.static_options {
-                ui.label(RichText::new(format!("{} = {:?}", o.name, o.choices)).monospace().size(11.5));
-            }
-        });
-    egui::CollapsingHeader::new(format!("Dynamic Options ({})", sm.dynamic_options.len()))
-        .default_open(true)
-        .show(ui, |ui| {
-            for o in &sm.dynamic_options {
-                ui.label(RichText::new(format!("{} = {:?}", o.name, o.choices)).monospace().size(11.5));
-            }
-        });
-    egui::CollapsingHeader::new(format!("Samplers ({})", sm.samplers.len()))
-        .show(ui, |ui| {
-            for s in &sm.samplers {
-                ui.label(RichText::new(s).monospace().size(11.5));
-            }
-        });
-    egui::CollapsingHeader::new(format!("Uniform Blocks ({})", sm.uniform_blocks.len()))
-        .show(ui, |ui| {
-            for ub in &sm.uniform_blocks {
-                egui::CollapsingHeader::new(format!("{} ({} bytes, {} uniforms)", ub.name, ub.size, ub.uniforms.len()))
-                    .show(ui, |ui| {
-                        for u in &ub.uniforms {
-                            ui.label(RichText::new(format!("+0x{:03X}  {}", u.offset, u.name)).monospace().size(11.0));
-                        }
-                    });
-            }
-        });
+    theme::group(ui, format!("Static options ({})", sm.static_options.len()), true, |ui| {
+        for (i, o) in sm.static_options.iter().enumerate() {
+            text_row(ui, i, &o.name, o.choices.join(", "));
+        }
+    });
+    theme::group(ui, format!("Dynamic options ({})", sm.dynamic_options.len()), true, |ui| {
+        for (i, o) in sm.dynamic_options.iter().enumerate() {
+            text_row(ui, i, &o.name, o.choices.join(", "));
+        }
+    });
+    theme::group(ui, format!("Samplers ({})", sm.samplers.len()), false, |ui| {
+        for (i, sampler) in sm.samplers.iter().enumerate() {
+            text_row(ui, i, sampler, "");
+        }
+    });
+    theme::group(ui, format!("Uniform blocks ({})", sm.uniform_blocks.len()), false, |ui| {
+        for block in &sm.uniform_blocks {
+            theme::group(ui, format!("{} ({} bytes)", block.name, block.size), false, |ui| {
+                for (i, uniform) in block.uniforms.iter().enumerate() {
+                    text_row(ui, i, &uniform.name, format!("0x{:03X}", uniform.offset));
+                }
+            });
+        }
+    });
 }
 
 fn insert_bool_key(curve: &mut Option<joobitz_formats::bfres::AnimCurve>, frame: f32, visible: bool) {
@@ -991,5 +685,203 @@ fn set_bone_vis_key(anim: &mut BoneVisAnim, target_idx: u32, frame: f32, visible
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: Color32, _: &Material) {}
+// ---------------------------------------------------------------------------------------------
+// Aligned rows
+// ---------------------------------------------------------------------------------------------
+
+/// Number of value columns, so values of different sizes line up.
+const COLUMNS: usize = 4;
+
+/// A row with its name in a fixed column and its value in the rest.
+fn field_row<R>(ui: &mut egui::Ui, index: usize, name: &str, value: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let height = ui.spacing().interact_size.y;
+    let width = ui.available_width();
+    let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, height));
+    if index % 2 == 1 {
+        ui.painter().rect_filled(row.expand2(egui::vec2(2.0, 1.0)), theme::RADIUS, tokens::stripe());
+    }
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.allocate_ui_with_layout(row.size(), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let name_width = (width * 0.42).clamp(100.0, 220.0);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(name_width, height), egui::Sense::hover());
+        let label = egui::Label::new(RichText::new(name)).truncate().selectable(false);
+        let room = rect.with_min_x(rect.left() + 6.0);
+        ui.new_child(
+            egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        )
+        .add(label);
+        if !name.is_empty() {
+            response.on_hover_text(name);
+        }
+        value(ui)
+    })
+    .inner
+}
+
+/// Width of one of `count` cells that fill the row.
+fn cell_width(ui: &egui::Ui, count: usize) -> f32 {
+    let gaps = ui.spacing().item_spacing.x * (count - 1) as f32;
+    ((ui.available_width() - gaps) / count as f32).max(20.0)
+}
+
+/// Up to `COLUMNS` numbers in the value columns. Returns whether one changed.
+fn number_cells<N: egui::emath::Numeric>(ui: &mut egui::Ui, values: &mut [N], speed: f64) -> bool {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    // Without room above and below, so a cell is no taller than its row.
+    ui.spacing_mut().button_padding = egui::vec2(2.0, 0.0);
+    let size = egui::vec2(cell_width(ui, COLUMNS), ui.spacing().interact_size.y);
+    let mut changed = false;
+    for value in values {
+        changed |= ui.add_sized(size, egui::DragValue::new(value).speed(speed).max_decimals(3)).changed();
+    }
+    changed
+}
+
+/// The rows of a shader parameter. Returns whether it changed.
+fn param_rows(ui: &mut egui::Ui, index: usize, name: &str, value: &mut ParamValue) -> bool {
+    /// Rows of `per_row` numbers, with the name on the first.
+    fn number_rows<N: egui::emath::Numeric>(
+        ui: &mut egui::Ui,
+        index: usize,
+        name: &str,
+        values: &mut [N],
+        per_row: usize,
+        speed: f64,
+    ) -> bool {
+        let mut changed = false;
+        for (r, row) in values.chunks_mut(per_row).enumerate() {
+            let name = if r == 0 { name } else { "" };
+            changed |= field_row(ui, index, name, |ui| number_cells(ui, row, speed));
+        }
+        changed
+    }
+    let mut parts = |rows: &mut [(&str, &mut [f32])]| {
+        let mut changed = false;
+        field_row(ui, index, name, |_| ());
+        for (part, values) in rows {
+            changed |= field_row(ui, index, &format!("    {part}"), |ui| number_cells(ui, values, 0.02));
+        }
+        changed
+    };
+    match value {
+        ParamValue::Float(v) if name.to_lowercase().contains("color") && matches!(v.len(), 3 | 4) => {
+            field_row(ui, index, name, |ui| {
+                ui.spacing_mut().interact_size.x = cell_width(ui, COLUMNS);
+                if let Ok(rgba) = <&mut [f32; 4]>::try_from(v.as_mut_slice()) {
+                    ui.color_edit_button_rgba_unmultiplied(rgba).changed()
+                } else if let Ok(rgb) = <&mut [f32; 3]>::try_from(v.as_mut_slice()) {
+                    ui.color_edit_button_rgb(rgb).changed()
+                } else {
+                    false
+                }
+            })
+        }
+        ParamValue::Float(v) => {
+            // 2x2 matrices and up are laid out by row.
+            let per_row = match v.len() {
+                6 | 9 => 3,
+                _ => COLUMNS,
+            };
+            number_rows(ui, index, name, v, per_row, 0.02)
+        }
+        ParamValue::Int(v) => number_rows(ui, index, name, v, COLUMNS, 0.1),
+        ParamValue::UInt(v) => number_rows(ui, index, name, v, COLUMNS, 0.1),
+        ParamValue::Bool(v) => field_row(ui, index, name, |ui| {
+            let mut changed = false;
+            for x in v.iter_mut() {
+                changed |= ui.checkbox(x, "").changed();
+            }
+            changed
+        }),
+        ParamValue::TexSrt { values, .. } | ParamValue::TexSrtEx { values, .. } => {
+            let (scale, rest) = values.split_at_mut(2);
+            let (rotation, translation) = rest.split_at_mut(1);
+            parts(&mut [("Scale", scale), ("Rotation", rotation), ("Translation", &mut translation[..2])])
+        }
+        ParamValue::Srt2d(a) => {
+            let (scale, rest) = a.split_at_mut(2);
+            let (rotation, translation) = rest.split_at_mut(1);
+            parts(&mut [("Scale", scale), ("Rotation", rotation), ("Translation", &mut translation[..2])])
+        }
+        ParamValue::Srt3d(a) => {
+            let (scale, rest) = a.split_at_mut(3);
+            let (rotation, translation) = rest.split_at_mut(3);
+            parts(&mut [("Scale", scale), ("Rotation", rotation), ("Translation", &mut translation[..3])])
+        }
+    }
+}
+
+/// The size of a single number, as wide as two of the columns.
+fn value_size(ui: &egui::Ui) -> egui::Vec2 {
+    egui::vec2(cell_width(ui, 2), ui.spacing().interact_size.y)
+}
+
+fn edit_row(ui: &mut egui::Ui, index: usize, name: &str, value: &mut String) -> bool {
+    field_row(ui, index, name, |ui| {
+        ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()).align(egui::Align2::LEFT_CENTER)).changed()
+    })
+}
+
+fn name_row(ui: &mut egui::Ui, value: &mut String) -> bool {
+    edit_row(ui, 0, "Name", value)
+}
+
+fn check_row(ui: &mut egui::Ui, index: usize, name: &str, value: &mut bool) -> bool {
+    field_row(ui, index, name, |ui| ui.checkbox(value, "").changed())
+}
+
+/// A value that can't be edited.
+fn text_row(ui: &mut egui::Ui, index: usize, name: &str, value: impl ToString) {
+    let value = value.to_string();
+    field_row(ui, index, name, |ui| {
+        ui.add(egui::Label::new(RichText::new(&value).color(tokens::muted())).truncate());
+    });
+}
+
+/// Picks one of `names`. Returns it when another one was picked.
+fn pick_row(ui: &mut egui::Ui, index: usize, name: &str, now: usize, names: &[String]) -> Option<usize> {
+    let current = names.get(now).map_or("None", String::as_str);
+    field_row(ui, index, name, |ui| combo(ui, name, now, current, names))
+}
+
+fn combo(ui: &mut egui::Ui, id: &str, now: usize, current: &str, names: &[String]) -> Option<usize> {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id).width(ui.available_width()).truncate().selected_text(current).show_ui(ui, |ui| {
+        for (i, name) in names.iter().enumerate() {
+            if ui.selectable_label(i == now, name).clicked() && i != now {
+                picked = Some(i);
+            }
+        }
+    });
+    picked
+}
+
+/// What all animations have.
+fn anim_rows(
+    ui: &mut egui::Ui,
+    name: &mut String,
+    frame_count: &mut u32,
+    looping: &mut bool,
+    act: &mut InspectorActions,
+) {
+    act.dirty |= name_row(ui, name);
+    act.dirty |= field_row(ui, 1, "Frames", |ui| {
+        ui.add_sized(value_size(ui), egui::DragValue::new(frame_count).range(1..=100_000)).changed()
+    });
+    act.dirty |= check_row(ui, 2, "Loops", looping);
+}
+
+/// Buttons that set a visibility key at the current frame. Returns what to set it to.
+fn key_row(ui: &mut egui::Ui, index: usize, name: &str, frame: f32) -> Option<bool> {
+    field_row(ui, index, name, |ui| {
+        let mut key = None;
+        for (label, visible) in [("Show", true), ("Hide", false)] {
+            let hint = format!("From frame {frame:.0} on");
+            if ui.button(label).on_hover_text(hint).clicked() {
+                key = Some(visible);
+            }
+        }
+        key
+    })
+}
