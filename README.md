@@ -1,72 +1,104 @@
-# Joobitz — New Super Mario Bros. U Deluxe Modding Studio & Blender Add-on
+# Joobitz
 
-**Joobitz** is a two-part toolkit for modding **New Super Mario Bros. U Deluxe** (`.Nin_NX_NVN.szs`, Switch BFRES v8.1.1, BNTX, `Wii_UBER.Nin_NX_NVN.bfsha`, and `Sound.bfsar`):
+Joobitz is a modding toolkit for **New Super Mario Bros. U Deluxe**. It replaces the Switch Toolbox / Collada / SMD / browser-audio workflow with a native desktop studio and a standalone Blender add-on.
 
-1. **Joobitz Studio** (`joobitz.exe`) — A native Rust + `egui`/`wgpu` desktop studio modeled on SSBH Studio's clean dark UI with live `Wii_UBER` 3D shading, full shader/material editing, editable Skin Count (0–4), embedded BNTX texture studio, skeletal + visibility + texture-pattern animation preview, and a native instant-playback `Sound.bfsar` Studio.
-2. **Joobitz Blender Add-on** (`blender_addon/joobitz_blender`) — A Blender 4.2+ / 5.0+ add-on for direct `.Nin_NX_NVN.szs` / `.bfres` model, skeletal animation (`FSKA`), and visibility animation (`FBVS` / `FMAA`) import & export via `joobitz-cli`, with an **Open in Joobitz** topbar button.
+The two tools work on the same game files and can be used together or separately:
 
----
+- **Joobitz Studio** — desktop editor for models, materials, shaders, textures, animations, and `Sound.bfsar`
+- **Joobitz Blender Add-on** — Blender 4.2+ / 5.x import and export for models and animations, with no Studio or CLI dependency
 
-## Pain Points Eliminated
+Game assets are not included. Use files dumped from your own copy of the game.
 
-| Old Workflow (Switch-Toolbox + Collada + SMD + Web Audio Tool) | Joobitz |
+## What it handles
+
+| File | What Joobitz does |
 | --- | --- |
-| Export `.DAE`, lose **Mark Sharp** / custom split normals | Direct `.Nin_NX_NVN.szs` / `.bfres` export preserving split normals & sharp edges |
-| Run `fix_skeleton.py` manually to fix Z-up vs Y-up & bone axes | Automatic Z-up ↔ Y-up & Reference Skeleton Axis Alignment built into both Blender export & Joobitz Studio (including Straighten Legs, Pelvis Height, Lift, Gimbal Nudge, `*_all_root` auto-wrap) |
-| **Skin Count** locked to 1 unless mesh matches original name | Editable **Skin Count (0–4)** per shape in Joobitz Studio & Blender (or Auto from weights), automatically updating `_i0`/`_w0`, `FSKL` palettes, and inverse bind matrices |
-| Can't add materials, can't edit shaders, no alpha eyelashes | Add / Duplicate / Delete materials, edit `Wii_UBER` Shader Options / RenderInfos / ShaderParams / Samplers live, one-click **Alpha Mask (Cutout)** & **Translucent** presets, and inspect/swap `Wii_UBER.Nin_NX_NVN.bfsha` |
-| Source Engine `.SMD` exporter + single-collection hack | Direct `FSKA` export from active Action or batch-export all Actions in Blender 4.2+ & 5.0+ |
-| Must open Anim folder before Model; frame count stuck until reopen | Open Model & Animation `.szs` in **any order**; editing `Frame Count` updates immediately |
-| Vis mesh animations unknown | Full read, write, preview, and Blender keyframing for **Bone Visibility (`FBVS`)** and **Material Visibility (`FMAA _fvm`)** + **Eye Texture Pattern (`FMAA _ftp`)** |
-| Browser-based `Sound.bfsar` tool, slow "Render and play", trailing silence, no shortcuts, no character bulk export | Native `cpal` instant-playback **Sound Studio**, zero blank silence, `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+R` / `Ctrl+E` / `Space` shortcuts, character quick-filter chips, multi-select **Bulk Export WAVs**, and **Bulk Replace from Folder** |
+| `.Nin_NX_NVN.szs` / `.bfres` | Read and write Switch BFRES models, skeletons, shapes, materials, and embedded textures |
+| `textures.bntx` | Decode, replace, add, and export BNTX textures |
+| `Wii_UBER.Nin_NX_NVN.bfsha` | Inspect shader models and edit material shader options |
+| Animation `.szs` | Skeletal (`FSKA`), material / eye (`FMAA`), and bone visibility (`FBVS`) animations |
+| `Sound.bfsar` | Browse, play, export, and replace character voices and other waves |
 
----
+## Joobitz Studio
 
-## Building
+Studio is a native Windows app with a live 3D viewport, independent left-rail tabs, and a Sound Studio.
 
-Requires Rust stable (`cargo`).
+- Open model and animation `.szs` files in any order
+- **Attach Head** mounts a paired `*H_model` onto the body's `face_1` bone
+- Edit **Skin Count (0–4)** per shape
+- Add, duplicate, and delete materials
+- Apply Opaque, Alpha Mask, and Translucent presets
+- Edit `Wii_UBER` shader options, render infos, shader params, and samplers
+- Sampler slots keep the `_a0` / `_a1` / `_a2` names and show a texture thumbnail beside each one
+- Preview skeletal, visibility, and texture-pattern animations
+- Play `Sound.bfsar` immediately, bulk-export WAVs, and bulk-replace from a folder
+- **File → Open Recent** remembers the last opened files
+
+### Build and run
+
+Requires a recent stable Rust toolchain.
 
 ```powershell
-# Build Joobitz Studio + joobitz-cli (release)
 cargo build --release --workspace
-
-# Run Joobitz Studio
 .\target\release\joobitz.exe
-
-# Run full unit + real NSMBU DX integration tests
-cargo test -p joobitz_formats
 ```
 
-Outputs:
-- `target/release/joobitz.exe` — Joobitz Studio desktop application
-- `target/release/joobitz-cli.exe` — Fast native bridge used by the Blender add-on
+Optional CLI for inspect / convert / skeleton-fix scripts:
 
----
+```powershell
+.\target\release\joobitz-cli.exe inspect PeachMdl.Nin_NX_NVN.szs
+```
 
-## Installing the Blender Add-on (Blender 4.2+ / 5.0+)
+### Studio shortcuts
 
-1. Zip the `blender_addon/joobitz_blender` folder (or point Blender at it).
-2. In Blender: **Edit → Preferences → Add-ons → Install from Disk...** and enable **Joobitz — NSMBU Deluxe Tools**.
-3. Open the **Joobitz** tab in the 3D Viewport sidebar (`N`), or click **Open in Joobitz** in the 3D Viewport header.
-   - `joobitz-cli.exe` and `joobitz.exe` are auto-detected from `target/release/` or `target/debug/` (or set their paths in Add-on Preferences).
+- `Ctrl+O` — open a `.szs`, `.bfres`, or `.bfsar`
+- `Ctrl+S` / `Ctrl+Shift+S` — save / save as
+- `Space` — play or pause the current animation, or play / stop the selected sound
+- `Ctrl+E` — export the selected wave as `.wav` in Sound Studio
+- `Ctrl+R` — replace the selected wave in Sound Studio
+- Viewport: left-drag orbit, middle/right-drag pan, scroll zoom
 
----
+## Blender add-on
 
-## Vis Mesh Animations in NSMBU Deluxe
+The add-on is standalone. It ships its own Python NSMBU Deluxe readers and writers and does not need `joobitz.exe` or `joobitz-cli.exe`.
 
-NSMBU Deluxe supports two native BFRES visibility animation mechanisms (plus texture-pattern swaps for Mario/Luigi/Peach win expressions):
+### Install
 
-1. **Bone Visibility (`FBVS`)** — Hides/shows any shape attached to a bone on exact frames (StepBool curve). In Blender, use **Joobitz → Vis & Mat → Add Bone Vis Track (FBVS)** and keyframe `0` (hidden) / `1` (visible).
-2. **Material Visibility (`FMAA _fvm`)** — Hides/shows any material on exact frames. Use **Add Material Vis Track (FMAA _fvm)** in Blender or **Model → + New Material Vis Anim** in Joobitz Studio.
-3. **Texture Pattern (`FMAA _ftp`)** — Swaps eye/mouth textures frame-by-frame (e.g., `PH_goal_puton_cap_ftp`, `PH_goal_glad_ftp`). Previewed live in Joobitz Studio's 3D viewport alongside skeletal animations.
+1. Zip the `blender_addon/joobitz_blender` folder.
+2. In Blender: **Edit → Preferences → Add-ons → Install from Disk...**
+3. Enable **Joobitz — NSMBU Deluxe Tools**.
+4. Open the **Joobitz** tab in the 3D Viewport sidebar (`N`).
 
----
+Blender 4.2 or newer is required. NumPy is used by the add-on and is included with official Blender builds.
 
-## Keyboard Shortcuts (Joobitz Studio)
+### Model workflow
 
-- `Ctrl+O` — Open `.szs` / `.bfres` / `Sound.bfsar` (or drag-and-drop onto the window)
-- `Ctrl+S` / `Ctrl+Shift+S` — Save / Save As
-- `Space` — Play / Pause animation (or Play / Stop audio in Sound Studio)
-- `Ctrl+E` (Sound Studio) — Export selected wave as `.wav`
-- `Ctrl+R` (Sound Studio) — Replace selected wave from `.wav` or `.bfwav`
-- Viewport: Left-drag = Orbit · Middle/Right-drag = Pan · Scroll = Zoom
+1. **Open Model .szs...** and pick one model from the list, for example `KB_model`.
+2. Leave **Attach Matching Head** on to import `KH_model` onto `face_1`.
+3. Edit the mesh, weights, materials, or skeleton in Blender.
+4. **Replace Model in .szs (Save)** writes back into the opened archive, or use **Save As New .szs...**.
+
+Export keeps Mark Sharp / custom split normals, can pack textures into BNTX, and can auto-align bone axes to a vanilla reference skeleton.
+
+### Animation workflow
+
+1. Select the body armature, for example `KB_model`.
+2. **Open Anim .szs...** and pick one animation from the list.
+3. **Load onto Selected Model** applies only that animation.
+4. Edit the action, then **Replace Selected Anim (Save)** to overwrite it in the archive.
+
+**Save Active Action As...** and **Batch Save All Actions...** write new animation files. Visibility tracks can be added from the **Vis & Mat** tab and keyed with `0` (hidden) or `1` (visible).
+
+**Open in Joobitz** in the viewport header is optional and only launches Studio if it is installed.
+
+## Tests
+
+```powershell
+cargo test --workspace
+```
+
+Format round-trip tests look for a local NSMBU Deluxe dump. If those files are missing, the tests skip instead of failing.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
