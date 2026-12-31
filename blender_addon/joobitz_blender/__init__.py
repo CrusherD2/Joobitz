@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Joobitz — NSMBU Deluxe Tools",
     "author": "Joobitz",
-    "version": (0, 2, 1),
+    "version": (0, 2, 2),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Joobitz",
     "description": "Standalone New Super Mario Bros. U Deluxe (.szs / .bfres) model, shader, skeletal, and visibility animation tools",
@@ -26,7 +26,7 @@ from bpy.props import (
     StringProperty,
 )
 
-from . import bridge, export_anim, export_model, import_anim, import_model, panels, updates, vis_anim
+from . import bridge, export_anim, export_model, ik, import_anim, import_model, panels, updates, vis_anim
 
 
 class JoobitzAddonPreferences(bpy.types.AddonPreferences):
@@ -49,6 +49,7 @@ class JoobitzAddonPreferences(bpy.types.AddonPreferences):
         description="Look for a newer version of this add-on on GitHub. Needs Blender's Allow Online Access",
         default=True,
     )
+    skipped_version: StringProperty(options={"HIDDEN"})
 
     def draw(self, context):
         layout = self.layout
@@ -130,6 +131,16 @@ class JoobitzSceneSettings(bpy.types.PropertyGroup):
         ],
         default="KEEP",
     )
+    anim_location: EnumProperty(
+        name="Location",
+        description="Which bones save where they move, besides how they turn",
+        items=[
+            ("ALL", "All Bones", "Save the location of every bone"),
+            ("BODY", "Body Only", "Only the whole body moves. Limbs keep the length they have in game"),
+            ("NONE", "None", "Export without location: bones only turn and scale, and the body stays in its rest place"),
+        ],
+        default="ALL",
+    )
     anim_items: CollectionProperty(type=JoobitzAnimListItem)
     anim_item_index: IntProperty(name="Selected Animation", default=0)
     show_more_save: BoolProperty(
@@ -208,6 +219,7 @@ CLASSES = (
     *export_model.CLASSES,
     *import_anim.CLASSES,
     *export_anim.CLASSES,
+    *ik.CLASSES,
     *vis_anim.CLASSES,
     *updates.CLASSES,
     *panels.CLASSES,

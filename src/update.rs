@@ -337,6 +337,38 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// Windows keeps telling a program where it was started from after its file is moved aside, so
+    /// a restart runs the new version. The program here is a copy of this test.
+    #[test]
+    #[cfg(windows)]
+    fn a_replaced_program_restarts_as_the_new_one() {
+        let folder = std::env::temp_dir().join(format!("joobitz_restart_{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("joobitz.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let replaced = std::process::Command::new(&program)
+            .args(["--ignored", "--exact", "update::tests::replace_myself"])
+            .output()
+            .unwrap();
+        assert!(replaced.status.success(), "{}", String::from_utf8_lossy(&replaced.stdout));
+        assert!(String::from_utf8_lossy(&replaced.stdout).contains("1 passed"));
+        assert!(folder.join("joobitz.old").is_file());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Run by the test above, never by itself.
+    #[test]
+    #[ignore]
+    fn replace_myself() {
+        let running = std::env::current_exe().unwrap();
+        if running.file_name().unwrap() != "joobitz.exe" {
+            return;
+        }
+        install(&zip_of(&[("a/joobitz.exe", b"MZ new")]), &running).unwrap();
+        let restarted = std::env::current_exe().unwrap();
+        assert_eq!(std::fs::read(restarted).unwrap(), b"MZ new");
+    }
+
     /// Needs the internet: `cargo test -- --ignored finds_and_downloads`
     #[test]
     #[ignore]

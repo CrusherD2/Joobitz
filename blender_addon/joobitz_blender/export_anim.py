@@ -11,7 +11,7 @@ import bpy
 from bpy.props import BoolProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
 
-from . import bridge
+from . import bridge, ik
 from .export_model import find_target_armature
 from .import_model import ZUP_TO_YUP_MAT
 from .nsmbu import NsmbuPackage
@@ -55,6 +55,7 @@ def _action_range(context, action) -> Tuple[int, int]:
 
 
 def _sample_action_to_skeletal_anim(context, arm, action, name: str, looping: bool, game) -> Tuple[SkeletalAnim, float]:
+    location = context.scene.joobitz.anim_location
     old_action = arm.animation_data.action if arm.animation_data else None
     old_frame = context.scene.frame_current
     if not arm.animation_data:
@@ -96,12 +97,16 @@ def _sample_action_to_skeletal_anim(context, arm, action, name: str, looping: bo
             continue
         tr = tracks[n]
         curves: List[AnimCurve] = []
-        for series, offsets in ((tr["s"], (0x04, 0x08, 0x0C)), (tr["r"], (0x20, 0x24, 0x28)), (tr["t"], (0x10, 0x14, 0x18))):
+        parent = rig.game_parent[n]
+        moves = location == "ALL" or (location == "BODY" and (n == "skl_root" or not parent))
+        channels = [(tr["s"], (0x04, 0x08, 0x0C)), (tr["r"], (0x20, 0x24, 0x28))]
+        if moves:
+            channels.append((tr["t"], (0x10, 0x14, 0x18)))
+        for series, offsets in channels:
             for ch, off in enumerate(offsets):
                 vals = [v[ch] for _, v in series]
                 if max(vals) - min(vals) > 1e-5:
                     curves.append(_make_linear_curve(off, [(f, v[ch]) for f, v in series]))
-        parent = rig.game_parent[n]
         bone_anims.append(
             BoneAnim(
                 name=n,
@@ -109,7 +114,8 @@ def _sample_action_to_skeletal_anim(context, arm, action, name: str, looping: bo
                 segment_scale_compensate=bool(parent) and parent not in scaled,
                 base_scale=tr["s"][0][1],
                 base_rotation=tr["r"][0][1] + [0.0],
-                base_translation=tr["t"][0][1],
+                # Without one, the game keeps the bone where its skeleton has it
+                base_translation=tr["t"][0][1] if moves else None,
                 curves=curves,
             )
         )
@@ -264,7 +270,8 @@ def export_nsmbu_animations(
             looping = existing[name].looping
         else:
             looping = bool(act.get("joobitz_loop", act.use_cyclic))
-        anim, err = _sample_action_to_skeletal_anim(context, arm, act, name, looping, game)
+        with ik.shown_by(arm, act):
+            anim, err = _sample_action_to_skeletal_anim(context, arm, act, name, looping, game)
         skeletal_anims.append(anim)
         misfit = max(misfit, err)
     bone_vis_anims, mat_vis_anims = _collect_vis_anims(context, arm, actions)

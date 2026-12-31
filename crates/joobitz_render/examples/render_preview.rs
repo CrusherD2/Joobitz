@@ -27,7 +27,7 @@ fn main() {
     let [model, index, out, rest @ ..] = args.as_slice() else {
         eprintln!(
             "usage: render_preview <model.szs> <model index> <out.png> [yaw=0.35] [pitch=0.18] [zoom=1] \
-             [skeleton=1] [axes=1] [anim=file.szs:name:frame]"
+             [skeleton=1] [axes=1] [weights=bone name] [fov=40] [anim=file.szs:name:frame]"
         );
         return;
     };
@@ -56,13 +56,16 @@ fn main() {
     renderer.upload_textures(device, queue, &pkg.bfres);
     let (min, max) = renderer.upload_model_with_head(device, &pkg.bfres, index, true);
     let mut camera = OrbitCamera::default();
+    camera.fov_y_rad = number("fov", joobitz_render::DEFAULT_FOV).to_radians();
     camera.frame_bounds(min, max);
     camera.yaw = number("yaw", 0.35);
     camera.pitch = number("pitch", 0.18);
     camera.distance /= number("zoom", 1.0);
 
+    let bones = &pkg.bfres.models[index].skeleton.bones;
+    let bone = option("weights").map(|name| bones.iter().position(|b| b.name == name).expect("no such bone"));
     let opts = RenderOptions {
-        shading: ShadingMode::WiiUber,
+        shading: if bone.is_some() { ShadingMode::BoneWeights } else { ShadingMode::WiiUber },
         show_grid: true,
         show_skeleton: option("skeleton").is_some(),
         show_bone_axes: option("axes").is_some(),
@@ -71,7 +74,7 @@ fn main() {
         attach_head: true,
         selected_model: index,
         selected_shape: None,
-        selected_bone: None,
+        selected_bone: bone,
         active_skeletal_anim: anim.as_ref().map(|a| &a.0),
         active_material_anim: None,
         active_bone_vis_anim: None,

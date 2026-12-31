@@ -1,10 +1,12 @@
-"""Finds newer add-on releases on GitHub and installs them over this copy, without restarting Blender."""
+"""Finds newer add-on releases on GitHub and installs them over this copy, then reopens Blender."""
 
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -26,7 +28,13 @@ state = "IDLE"
 message = ""
 release = None
 
+# Tells the Blender that opens after an update to say so
+REOPENED = "JOOBITZ_UPDATED"
+
+_waits = 0
 _finished = None
+# Whether to ask about a version that is found, as the check at the start does.
+_ask = False
 
 
 def current_version() -> tuple:
@@ -172,7 +180,7 @@ def _redraw():
 
 def _poll():
     """Runs in Blender's own thread, as nothing else may touch its data."""
-    global state, message, release, _finished
+    global state, message, release, _finished, _ask
     if _finished is None:
         return 0.2
     kind, value = _finished
@@ -181,15 +189,71 @@ def _poll():
         release = value
         newer = bool(value["version"]) and value["version"] > current_version()
         state = "AVAILABLE" if newer else "UP_TO_DATE"
+        if newer and _ask:
+            _ask_to_update()
+        _ask = False
     elif kind == "FILES":
         try:
             _apply(value)
         except Exception as e:
             state, message = "FAILED", f"Couldn't update: {e}"
+        # The outcome is in the new modules when the update worked.
+        now = sys.modules.get(__package__ + ".updates")
+        if now and now.state == "UPDATED":
+            now.reopen_blender()
+        else:
+            _tell(now.message if now else "Couldn't update", "ERROR")
     else:
         state, message = "FAILED", value
     _redraw()
     return None
+
+
+def _preferences():
+    addon = bpy.context.preferences.addons.get(__package__)
+    return addon.preferences if addon else None
+
+
+def _ask_to_update():
+    prefs = _preferences()
+    skipped = prefs and prefs.skipped_version == version_text(release["version"])
+    windows = bpy.context.window_manager.windows
+    if skipped or not release["url"] or is_source_copy() or not windows:
+        return
+    with bpy.context.temp_override(window=windows[0]):
+        bpy.ops.joobitz.offer_update("INVOKE_DEFAULT")
+
+
+def _tell(text: str, icon: str):
+    windows = bpy.context.window_manager.windows
+    if windows:
+        with bpy.context.temp_override(window=windows[0]):
+            bpy.context.window_manager.popup_menu(lambda menu, _: menu.layout.label(text=text), title="Joobitz", icon=icon)
+
+
+def unsaved_work() -> str:
+    """What reopening Blender would lose now: "", "FILE" or "IMAGES"."""
+    if any(i.is_dirty and i.source not in {"VIEWER", "GENERATED"} for i in bpy.data.images):
+        return "IMAGES"
+    return "FILE" if bpy.data.is_dirty else ""
+
+
+def reopen_blender():
+    """Starts Blender again with the open file. With unsaved work, it asks first."""
+    if unsaved_work():
+        windows = bpy.context.window_manager.windows
+        if windows:
+            with bpy.context.temp_override(window=windows[0]):
+                bpy.ops.joobitz.reopen_blender("INVOKE_DEFAULT")
+        return
+    program = Path(bpy.app.binary_path)
+    # On Windows this one starts Blender without a console window
+    launcher = program.with_name("blender-launcher.exe")
+    command = [str(launcher if launcher.is_file() else program)]
+    if bpy.data.filepath:
+        command.append(bpy.data.filepath)
+    subprocess.Popen(command, env={**os.environ, REOPENED: "1"}, close_fds=True)
+    bpy.ops.wm.quit_blender()
 
 
 def _start(new_state: str, failure: str, kind: str, work):
@@ -218,8 +282,13 @@ def install():
 
 
 def _check_at_start():
-    addon = bpy.context.preferences.addons.get(__package__)
-    if state == "IDLE" and is_online() and addon and addon.preferences.check_updates:
+    global _ask
+    if os.environ.pop(REOPENED, None):
+        _tell(f"Updated to Joobitz {version_text(current_version())}", "CHECKMARK")
+        return
+    prefs = _preferences()
+    if state == "IDLE" and is_online() and prefs and prefs.check_updates:
+        _ask = True
         check()
 
 
@@ -239,7 +308,7 @@ class JOOBITZ_OT_check_updates(bpy.types.Operator):
 class JOOBITZ_OT_install_update(bpy.types.Operator):
     bl_idname = "joobitz.install_update"
     bl_label = "Update Now"
-    bl_description = "Download the new version and switch to it. Your scene stays as it is"
+    bl_description = "Download the new version and reopen Blender with it. Asks before leaving unsaved work"
 
     @classmethod
     def poll(cls, context):
@@ -251,6 +320,90 @@ class JOOBITZ_OT_install_update(bpy.types.Operator):
             return {"CANCELLED"}
         install()
         return {"FINISHED"}
+
+
+class JOOBITZ_OT_offer_update(bpy.types.Operator):
+    bl_idname = "joobitz.offer_update"
+    bl_label = "Joobitz Update"
+    bl_options = {"INTERNAL"}
+
+    skip: bpy.props.BoolProperty(
+        name="Don't ask again about this version",
+        description="It can still be installed from the Joobitz tab",
+        options={"SKIP_SAVE"},
+    )
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=340, confirm_text="Update Now")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text=f"Joobitz {version_text(release['version'])} is out!", icon="INFO")
+        layout.label(text=f"You have {version_text(current_version())}. Blender reopens after updating.")
+        layout.operator("wm.url_open", text="See What's New", icon="URL").url = release["page"]
+        layout.prop(self, "skip")
+
+    def execute(self, context):
+        if state == "AVAILABLE":
+            install()
+        return {"FINISHED"}
+
+    def cancel(self, context):
+        prefs = _preferences()
+        if self.skip and prefs:
+            prefs.skipped_version = version_text(release["version"])
+
+
+class JOOBITZ_OT_reopen_blender(bpy.types.Operator):
+    bl_idname = "joobitz.reopen_blender"
+    bl_label = "Reopen Blender"
+    bl_description = "Start Blender again with this file, to finish the update"
+
+    def invoke(self, context, event):
+        if not unsaved_work():
+            return self.execute(context)
+        return context.window_manager.invoke_props_dialog(
+            self, width=360, title="Reopen Blender to finish updating",
+            confirm_text="OK" if unsaved_work() == "IMAGES" else "Save and Reopen")
+
+    def draw(self, context):
+        layout = self.layout
+        if unsaved_work() == "IMAGES":
+            layout.label(text="Some images have unsaved changes.", icon="ERROR")
+            layout.label(text="Save them with Image > Save All Images, then use")
+            layout.label(text="Reopen Blender in the Joobitz tab.")
+        else:
+            name = os.path.basename(bpy.data.filepath)
+            layout.label(text=f"{name or 'This scene'} has unsaved changes.", icon="INFO")
+            layout.label(text="Cancel to keep working and reopen Blender later.")
+
+    def execute(self, context):
+        unsaved = unsaved_work()
+        if unsaved == "IMAGES":
+            return {"CANCELLED"}
+        if unsaved and not bpy.data.filepath:
+            # Reopening waits until this new file has been saved
+            global _waits
+            _waits = 6
+            if not bpy.app.timers.is_registered(_reopen_once_saved):
+                bpy.app.timers.register(_reopen_once_saved, first_interval=0.5)
+            return bpy.ops.wm.save_as_mainfile("INVOKE_DEFAULT")
+        if unsaved:
+            bpy.ops.wm.save_mainfile()
+        # Blender can't close from inside its own dialog
+        bpy.app.timers.register(reopen_blender, first_interval=0.1)
+        return {"FINISHED"}
+
+
+def _reopen_once_saved():
+    global _waits
+    if bpy.data.filepath and not unsaved_work():
+        reopen_blender()
+        return None
+    browsing = any(a.type == "FILE_BROWSER" for w in bpy.context.window_manager.windows for a in w.screen.areas)
+    # Blender saves a moment after its file browser has closed
+    _waits = 6 if browsing else _waits - 1
+    return 0.5 if _waits > 0 else None
 
 
 def has_news() -> bool:
@@ -278,6 +431,7 @@ def draw_status(layout):
         return
     if state == "UPDATED":
         layout.label(text=f"Updated to Joobitz {current}", icon="CHECKMARK")
+        layout.operator(JOOBITZ_OT_reopen_blender.bl_idname, icon="FILE_REFRESH")
         return
     if state == "CHECKING":
         layout.label(text="Checking for updates...", icon="SORTTIME")
@@ -296,7 +450,7 @@ def draw_status(layout):
     row.operator(JOOBITZ_OT_check_updates.bl_idname, icon="FILE_REFRESH")
 
 
-CLASSES = (JOOBITZ_OT_check_updates, JOOBITZ_OT_install_update)
+CLASSES = (JOOBITZ_OT_check_updates, JOOBITZ_OT_install_update, JOOBITZ_OT_offer_update, JOOBITZ_OT_reopen_blender)
 
 
 def register():
@@ -305,6 +459,6 @@ def register():
 
 
 def unregister():
-    for timer in (_check_at_start, _poll):
+    for timer in (_check_at_start, _poll, _reopen_once_saved):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
