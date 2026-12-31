@@ -4,7 +4,7 @@ one-click Load / Replace / Save workflows, and Material Properties Shader Panel.
 import os
 import bpy
 
-from . import bridge, export_anim, export_model, import_anim, import_model, updates, vis_anim
+from . import bridge, export_anim, export_model, ik, import_anim, import_model, updates, vis_anim
 
 
 class JOOBITZ_UL_model_list(bpy.types.UIList):
@@ -180,7 +180,8 @@ class JOOBITZ_PT_main_panel(bpy.types.Panel):
         arm = export_model.find_target_armature(context)
         tbox = layout.box()
         if arm:
-            tbox.label(text=f"Target Rig: {arm.name} ({len(arm.data.bones)} bones)", icon="ARMATURE_DATA")
+            bones = sum(not b.name.startswith("BL_") for b in arm.data.bones)
+            tbox.label(text=f"Target Rig: {arm.name} ({bones} bones)", icon="ARMATURE_DATA")
             if arm.animation_data and arm.animation_data.action:
                 act = arm.animation_data.action
                 r0, r1 = int(round(act.frame_range[0])), int(round(act.frame_range[1]))
@@ -207,10 +208,14 @@ class JOOBITZ_PT_main_panel(bpy.types.Panel):
             )
             box.operator(import_anim.JOOBITZ_OT_load_selected_anim.bl_idname, icon="PLAY")
 
+        if arm:
+            ik.draw(layout, context, arm)
+
         sbox = layout.box()
         sbox.label(text="2. Replace / Save Changes", icon="FILE_TICK")
         sbox.prop(settings, "anim_model_szs")
         sbox.prop(settings, "anim_loop")
+        sbox.prop(settings, "anim_location")
         col = sbox.column(align=True)
         col.operator(export_anim.JOOBITZ_OT_replace_selected_anim.bl_idname, icon="FILE_REFRESH")
         opened = settings.show_more_save

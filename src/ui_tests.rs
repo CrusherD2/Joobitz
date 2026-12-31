@@ -265,7 +265,29 @@ fn an_update_is_offered_and_waits_for_unsaved_changes() {
     ui.shot("none");
     ui.press(Modifiers::COMMAND, Key::Comma);
     ui.harness.state_mut().updater.state = State::Available(sample_release());
+    ui.harness.state_mut().offer_update();
+    ui.harness.run_steps(10);
+    assert!(ui.has("Joobitz 99.1.0 is out!"));
+    ui.shot("popup");
+    ui.click("Later");
+    assert!(!ui.has("is out!"));
+    ui.harness.state_mut().offer_update();
     ui.steps();
+    ui.harness.state_mut().updater.state = State::Installed(sample_release());
+    ui.harness.run_steps(10);
+    ui.shot("popup_installed");
+    ui.harness.state_mut().model_dirty = true;
+    ui.click("Restart Now");
+    assert!(ui.has("Save changes before restarting?"));
+    ui.click("Cancel");
+    ui.harness.state_mut().model_dirty = false;
+    ui.harness.state_mut().updater.state = State::Available(sample_release());
+    ui.harness.state_mut().offer_update();
+    ui.harness.run_steps(10);
+    ui.click("Don't ask again about this version");
+    ui.harness.state_mut().offer_update();
+    ui.steps();
+    assert!(!ui.has("is out!"), "not asked about again");
     ui.click("Update to Joobitz 99.1.0");
     ui.harness.run_steps(10);
     assert!(ui.has("Joobitz 99.1.0 is available"));
@@ -324,4 +346,36 @@ fn tabs_and_settings() {
     ui.harness.get_all_by_label("Fold this panel away").next().unwrap().click();
     ui.harness.set_size(Vec2::new(960.0, 600.0));
     ui.shot("small");
+}
+
+#[test]
+fn matching_animations_and_field_of_view() {
+    let (Some(model), Some(animations)) = (game_file(MODEL), game_file(ANIMATIONS)) else { return };
+    let mut ui = Ui::new("matching");
+    ui.harness.state_mut().open_any_file(&model);
+    ui.harness.run_steps(10);
+    let fov = |ui: &Ui| ui.harness.state().camera.fov_y_rad.to_degrees().round();
+    assert_eq!(fov(&ui), 40.0);
+    let slider = ui.harness.get_by_role(egui::accesskit::Role::Slider).rect();
+    ui.click_at(slider.center().x, slider.center().y);
+    assert!(fov(&ui) > 45.0, "{}", fov(&ui));
+    ui.shot("fov");
+
+    ui.harness.get_by_label("Animations").click();
+    ui.steps();
+    ui.shot("offered");
+    ui.click("Open Animations");
+    assert_eq!(ui.harness.state().anim_path.as_deref(), Some(animations.as_path()));
+    assert!(!ui.has("Open Animations"), "not offered again once it is open");
+    ui.shot("opened");
+
+    // Without a match nothing is offered.
+    let alone = std::env::temp_dir().join(format!("joobitz_alone_{}", std::process::id()));
+    std::fs::create_dir_all(&alone).unwrap();
+    let copy = alone.join("WarioMdl.Nin_NX_NVN.szs");
+    std::fs::copy(&model, &copy).unwrap();
+    ui.harness.state_mut().open_any_file(&copy);
+    ui.steps();
+    assert!(!ui.has("Open Animations"));
+    std::fs::remove_dir_all(&alone).unwrap();
 }

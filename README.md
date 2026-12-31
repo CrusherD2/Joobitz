@@ -33,10 +33,12 @@ Studio is a native Windows app with a live 3D viewport and a tab each for models
 - Preview skeletal, visibility, and texture-pattern animations on a timeline drawn as a course: keyframes are coins, and the end is a pipe when the animation loops or a goal pole when it doesn't
 - Hear every sound in `Sound.bfsar` as the game plays it, see the waves it is made of, and export or replace each one
 - Bulk-export sounds (as heard, or their original waves) and bulk-replace waves from a folder. Waves are named after the sound that plays them, with `_wave1`, `_wave2` and so on when it has several
+- Bone weights view for the selected bone, and a field of view slider
+- Offers the animation file that goes with a model when both are in one folder
 - Viewport with an endless floor grid, a clickable axis gizmo, and a skeleton drawn in front of the model
 - Dark and light mode, with the frame in one of four colors, under **File → Settings**
 - **File → Open Recent** remembers the last opened files, and **Close All** closes everything
-- Finds new versions on this repository's releases page, and updates itself from **Settings → Updates**
+- Looks for a new version at the start and asks whether to update. **Settings → Updates** does it any time
 - Reloading, closing, and exiting ask first when there are unsaved changes
 
 ### Build and run
@@ -97,6 +99,12 @@ Export keeps Mark Sharp / custom split normals, can pack textures into BNTX, and
 3. **Load onto Selected Model** applies only that animation.
 4. Edit the action, then **Replace Selected Anim (Save)** to overwrite it in the archive.
 
+**Location** decides which bones save where they move:
+
+- **All Bones** saves everything, as in Blender.
+- **Body Only** saves it for the root bones alone. Legs and arms keep the length they have in game, which suits animations retargeted from another game.
+- **None** exports without location. The body then also stays in its rest place.
+
 Under **More Save Options**, both buttons save a copy of the opened archive and leave the original alone. Each action keeps its own name: it replaces the animation with that name, or is added as a new one.
 
 - **Save Copy As...** saves the armature's active action.
@@ -106,9 +114,22 @@ Visibility tracks can be added from the **Vis & Mat** tab and keyed with `0` (hi
 
 **Open in Joobitz** in the viewport header is optional and only launches Studio if it is installed.
 
+### IK controls
+
+**IK Controls** in the **Anim** tab adds controls for the feet, hands, knees, and elbows of any character with the game's `leg_*` and `arm_*` bones.
+
+1. Load an animation and choose **Add to Legs + Arms**. The controls start out following it on every frame. Animations you load later are matched by themselves.
+2. Move the boxes for feet and hands, and the balls for the way knees and elbows point.
+3. **Hold in Place** keeps the selected controls still between two frames, for feet that slide or shake.
+4. Save as usual. The animation is saved the way it looks, without the controls.
+
+- **Use IK** / **Use FK** switch between the controls and the animation's own keys. The slider of each limb can be keyframed.
+- **Match IK to Animation** starts over from the animation's own keys. Its **Keep Limb Length** option stops legs and arms from stretching while the feet and hands stay in place.
+- **Bake & Remove IK** writes the result into the game's bones in every action that uses the controls, and removes them.
+
 ### Updates
 
-The add-on looks for a new version when Blender starts and offers it at the top of the **Joobitz** tab. **Update Now** switches to it without restarting Blender. You can also check from the **Tools** tab or the add-on's preferences, where the check at startup can be turned off.
+The add-on looks for a new version when Blender starts and asks whether to update. It is also offered at the top of the **Joobitz** tab. **Update Now** installs it and reopens Blender with the same file. If you have unsaved work, it asks to save first, and you can cancel and reopen later. You can also check from the **Tools** tab or the add-on's preferences, where the check at startup can be turned off.
 
 This needs **Preferences → System → Allow Online Access**. A copy that runs from a clone of this repository isn't overwritten: update it with Git. Version 0.1.0 can't update itself, in Studio or in Blender, so install the next version by hand.
 

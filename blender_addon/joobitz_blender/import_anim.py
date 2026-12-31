@@ -11,7 +11,7 @@ from bpy.props import StringProperty
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import bridge
+from . import bridge, ik
 from .export_model import find_target_armature
 from .nsmbu import NsmbuPackage
 from .nsmbu.bfres import eval_curve
@@ -136,6 +136,7 @@ def import_nsmbu_animations(
                 for c in fcs:
                     c.update()
 
+        ik.match(context, arm, ik.rigged(arm))
         context.scene.frame_start = 1
         context.scene.frame_end = max(1, fc + 1)
         context.scene.frame_set(1)

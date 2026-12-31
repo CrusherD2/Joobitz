@@ -7,9 +7,12 @@ struct CameraUniform {
     view_mat: mat4x4<f32>,
     camera_pos: vec4<f32>,
     // x = shading_mode (0=Wii_UBER, 1=Albedo, 2=Normals, 3=VertColor, 4=UV, 5=Weights),
-    // y = highlight_bone_index (-1 if none), zw = viewport size in pixels
+    // y unused, zw = viewport size in pixels
     debug_params: vec4<f32>,
     view_proj_inv: mat4x4<f32>,
+    // The bone whose weights are shown: x = its index, y and z = its smooth and rigid places in
+    // the palette (-1 if none), w = 1 when everything follows it
+    weight_bone: vec4<f32>,
 };
 
 struct MaterialUniform {
@@ -55,6 +58,11 @@ struct VertexOut {
     @location(4) bone_heat: f32,
 };
 
+fn shows_weight_of(palette_index: u32) -> bool {
+    let i = i32(palette_index);
+    return i == i32(cam.weight_bone.y) || i == i32(cam.weight_bone.z);
+}
+
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     let sc = i32(mat.render_params.w);
@@ -65,19 +73,18 @@ fn vs_main(v: VertexIn) -> VertexOut {
         vec4<f32>(0.0, 0.0, 0.0, 1.0),
     );
     var heat = 0.0;
-    let hi = i32(cam.debug_params.y);
 
     if (sc == 0) {
         // Rigidly attached to shape.bone_index (world matrix passed in shape_world_mat)
         skin_mat = mat.shape_world_mat;
-        if (hi >= 0 && i32(mat.extra_params.x) == hi) {
+        if (i32(mat.extra_params.x) == i32(cam.weight_bone.x)) {
             heat = 1.0;
         }
     } else if (sc == 1) {
         // Single-bone palette entry (world * inv_bind for smooth, world for rigid)
         let bi = min(v.bone_indices.x, 255u);
         skin_mat = bones.matrices[bi];
-        if (hi >= 0 && i32(bi) == hi) {
+        if (shows_weight_of(bi)) {
             heat = 1.0;
         }
     } else {
@@ -94,14 +101,14 @@ fn vs_main(v: VertexIn) -> VertexOut {
                      + bones.matrices[i1] * nw.y
                      + bones.matrices[i2] * nw.z
                      + bones.matrices[i3] * nw.w;
-            if (hi >= 0) {
-                if (i32(i0) == hi) { heat += nw.x; }
-                if (i32(i1) == hi) { heat += nw.y; }
-                if (i32(i2) == hi) { heat += nw.z; }
-                if (i32(i3) == hi) { heat += nw.w; }
-            }
+            if (shows_weight_of(i0)) { heat += nw.x; }
+            if (shows_weight_of(i1)) { heat += nw.y; }
+            if (shows_weight_of(i2)) { heat += nw.z; }
+            if (shows_weight_of(i3)) { heat += nw.w; }
         }
     }
+
+    heat = max(heat, cam.weight_bone.w);
 
     let wp = skin_mat * vec4<f32>(v.pos, 1.0);
     let nmat = mat3x3<f32>(skin_mat[0].xyz, skin_mat[1].xyz, skin_mat[2].xyz);

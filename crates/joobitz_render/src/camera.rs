@@ -3,6 +3,9 @@
 use glam::{Mat4, Vec3};
 use std::f32::consts::FRAC_PI_2;
 
+/// The usual field of view from top to bottom, in degrees.
+pub const DEFAULT_FOV: f32 = 40.0;
+
 #[derive(Debug, Clone)]
 pub struct OrbitCamera {
     pub target: Vec3,
@@ -19,7 +22,7 @@ impl Default for OrbitCamera {
             yaw: 0.35,
             pitch: 0.22,
             distance: 42.0,
-            fov_y_rad: 40.0f32.to_radians(),
+            fov_y_rad: DEFAULT_FOV.to_radians(),
         }
     }
 }
@@ -73,7 +76,7 @@ impl OrbitCamera {
         let view = self.view_matrix();
         let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x);
         let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y);
-        let scale = self.distance * 0.0016;
+        let scale = self.distance * 0.0016 * self.zoom_out();
         self.target -= right * (dx * scale);
         self.target += up * (dy * scale);
     }
@@ -86,7 +89,12 @@ impl OrbitCamera {
     /// Moves so the box fills the view, looking the way it already does.
     pub fn frame_bounds(&mut self, min: Vec3, max: Vec3) {
         self.target = 0.5 * (min + max);
-        self.distance = ((max - min).length().max(4.0) * 1.35).clamp(6.0, 800.0);
+        self.distance = ((max - min).length().max(4.0) * 1.35 / self.zoom_out()).clamp(6.0, 800.0);
+    }
+
+    /// How much more fits in the view than with the usual field of view.
+    fn zoom_out(&self) -> f32 {
+        (0.5 * self.fov_y_rad).tan() / (0.5 * DEFAULT_FOV.to_radians()).tan()
     }
 }
 

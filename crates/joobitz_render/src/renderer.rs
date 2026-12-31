@@ -9,7 +9,7 @@ use joobitz_formats::bfres::anim::{
     evaluate_bone_vis_anim, evaluate_material_anim, evaluate_skeletal_anim,
 };
 use joobitz_formats::bfres::{
-    BfresFile, BoneVisAnim, Material, MaterialAnim, Model, ParamValue, SkeletalAnim, WrapMode,
+    BfresFile, BoneVisAnim, Material, MaterialAnim, Model, ParamValue, SkeletalAnim, Skeleton, WrapMode,
 };
 use joobitz_formats::exchange::triangulate_lod;
 use std::collections::HashMap;
@@ -76,6 +76,7 @@ struct CameraUniform {
     camera_pos: [f32; 4],
     debug_params: [f32; 4],
     view_proj_inv: [[f32; 4]; 4],
+    weight_bone: [f32; 4],
 }
 
 #[repr(C)]
@@ -165,6 +166,7 @@ pub struct ViewportRenderer {
     _cam_bgl: wgpu::BindGroupLayout,
     mat_bgl: wgpu::BindGroupLayout,
     cam_buf: wgpu::Buffer,
+    head_cam_buf: wgpu::Buffer,
     bones_buf: wgpu::Buffer,
     head_bones_buf: wgpu::Buffer,
     cam_bg: wgpu::BindGroup,
@@ -387,6 +389,11 @@ impl ViewportRenderer {
             contents: bytemuck::bytes_of(&CameraUniform::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let head_cam_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("head_cam_buf"),
+            contents: bytemuck::bytes_of(&CameraUniform::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
 
         let identity_bones = vec![Mat4::IDENTITY.to_cols_array_2d(); 256];
         let bones_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -420,7 +427,7 @@ impl ViewportRenderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: cam_buf.as_entire_binding(),
+                    resource: head_cam_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -465,6 +472,7 @@ impl ViewportRenderer {
             _cam_bgl: cam_bgl,
             mat_bgl,
             cam_buf,
+            head_cam_buf,
             bones_buf,
             head_bones_buf,
             cam_bg,
@@ -713,31 +721,25 @@ impl ViewportRenderer {
 
         queue.write_buffer(&self.bones_buf, 0, bytemuck::cast_slice(&bone_palette));
 
-        // Find palette index of selected bone for Bone Weights heatmap mode
-        let highlight_pal_idx: f32 = match (model, opts.selected_bone) {
-            (Some(m), Some(bi)) => m
-                .skeleton
-                .smooth_bones
-                .iter()
-                .position(|&b| b as usize == bi)
-                .map(|p| p as f32)
-                .unwrap_or(bi as f32),
-            _ => -1.0,
-        };
-
         let cam_u = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             view_mat: view_mat.to_cols_array_2d(),
             camera_pos: camera.eye().extend(1.0).to_array(),
             debug_params: [
                 opts.shading as i32 as f32,
-                highlight_pal_idx,
+                0.0,
                 self.size.0 as f32,
                 self.size.1 as f32,
             ],
             view_proj_inv: view_proj.inverse().to_cols_array_2d(),
+            weight_bone: model.map_or(NO_WEIGHT_BONE, |m| weight_bone(&m.skeleton, opts.selected_bone)),
         };
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(&cam_u));
+        // The head has bones of its own, so all it can follow is the bone it is mounted on.
+        let mounted = paired_head.is_some_and(|(_, bone)| opts.selected_bone == Some(bone));
+        let head_weight = if mounted { [-1.0, -1.0, -1.0, 1.0] } else { NO_WEIGHT_BONE };
+        let head_cam_u = CameraUniform { weight_bone: head_weight, ..cam_u };
+        queue.write_buffer(&self.head_cam_buf, 0, bytemuck::bytes_of(&head_cam_u));
 
         let mut sticks = Vec::new();
         if opts.show_skeleton && let Some(m) = model {
@@ -981,6 +983,19 @@ impl ViewportRenderer {
 
         queue.submit(std::iter::once(encoder.finish()));
     }
+}
+
+const NO_WEIGHT_BONE: [f32; 4] = [-1.0, -1.0, -1.0, 0.0];
+
+/// How shapes refer to a bone, for the shader. Rigid shapes name the bone itself. Skinned vertices
+/// name a place in the palette, which holds the smooth bones and then the rigid ones.
+fn weight_bone(skeleton: &Skeleton, bone: Option<usize>) -> [f32; 4] {
+    let Some(bone) = bone else { return NO_WEIGHT_BONE };
+    let place = |bones: &[u16]| bones.iter().position(|&b| b as usize == bone);
+    let smooth = place(&skeleton.smooth_bones);
+    let rigid = place(&skeleton.rigid_bones).map(|i| i + skeleton.smooth_bones.len());
+    let number = |i: Option<usize>| i.map_or(-1.0, |i| i as f32);
+    [bone as f32, number(smooth), number(rigid), 0.0]
 }
 
 fn build_gpu_shapes(device: &wgpu::Device, model: &Model, prefix_mat: Mat4) -> (Vec<GpuShape>, Vec3, Vec3) {
@@ -1321,4 +1336,20 @@ fn skeleton_sticks(model: &Model, world: &[Mat4], camera: &OrbitCamera, opts: &R
         sticks.push(stick(joint, joint, radius, color(i)));
     }
     sticks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_belong_to_the_selected_bone() {
+        // As in the game's files: the palette skips bones without weights and changes their order.
+        let skeleton = Skeleton { smooth_bones: vec![2, 4], rigid_bones: vec![1, 4], ..Default::default() };
+        assert_eq!(weight_bone(&skeleton, Some(2)), [2.0, 0.0, -1.0, 0.0]);
+        assert_eq!(weight_bone(&skeleton, Some(1)), [1.0, -1.0, 2.0, 0.0]);
+        assert_eq!(weight_bone(&skeleton, Some(4)), [4.0, 1.0, 3.0, 0.0]);
+        assert_eq!(weight_bone(&skeleton, Some(0)), [0.0, -1.0, -1.0, 0.0], "not the bone at that place");
+        assert_eq!(weight_bone(&skeleton, None), NO_WEIGHT_BONE);
+    }
 }

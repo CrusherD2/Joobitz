@@ -18,7 +18,7 @@ use joobitz_formats::bfres::{BoneVisAnim, MaterialAnim, MaterialAnimEntry, Mater
 use joobitz_formats::bfsha::BfshaFile;
 use joobitz_formats::bntx::{BntxFile, BntxFormat, BntxTexture};
 use joobitz_formats::NsmbuPackage;
-use joobitz_render::{OrbitCamera, RenderOptions, ShadingMode, ViewportRenderer};
+use joobitz_render::{DEFAULT_FOV, OrbitCamera, RenderOptions, ShadingMode, ViewportRenderer};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -94,7 +94,7 @@ pub struct JoobitzApp {
     selected_model_idx: usize,
 
     // Attached external animation package (can be loaded BEFORE or AFTER the model in ANY order!)
-    anim_path: Option<PathBuf>,
+    pub anim_path: Option<PathBuf>,
     pub anim_pkg: Option<NsmbuPackage>,
     anim_dirty: bool,
 
@@ -129,6 +129,8 @@ pub struct JoobitzApp {
     /// Move the camera to the model once it is uploaded.
     frame_model: bool,
     camera_turn: Option<Turn>,
+    /// The animation file that goes with the open model, if it lies in the same folder.
+    matching_anim: Option<PathBuf>,
     needs_gpu_tex_upload: bool,
 
     // Texture preview handle in inspector, cached BNTX thumbnails, & app logo texture
@@ -147,6 +149,10 @@ pub struct JoobitzApp {
     pub updater: Updater,
     /// Look for a new version at every start.
     check_updates: bool,
+    /// The window offering the version found at the start.
+    update_popup: bool,
+    /// A version the user doesn't want to be asked about again.
+    skipped_version: Option<String>,
 
     // Per-tab search filters & persisted recent files
     tex_filter: String,
@@ -221,7 +227,8 @@ impl JoobitzApp {
             renderer,
             viewport_tex_id: None,
             viewport_format,
-            camera: OrbitCamera::default(),
+            camera: OrbitCamera { fov_y_rad: load_fov().to_radians(), ..OrbitCamera::default() },
+            matching_anim: None,
             shading: ShadingMode::WiiUber,
             show_grid: true,
             show_skeleton: false,
@@ -243,6 +250,8 @@ impl JoobitzApp {
             look,
             updater,
             check_updates,
+            update_popup: false,
+            skipped_version: load_config("skipped_version.json"),
             tex_filter: String::new(),
             anim_filter: String::new(),
             recent_files: load_recent_files(),
@@ -316,6 +325,7 @@ impl JoobitzApp {
                 self.status =
                     format!("Loaded {name} ({} models, {textures} textures)", package.bfres.models.len());
                 self.model_path = Some(path.to_path_buf());
+                self.matching_anim = matching_anim(path);
                 self.selected_model_idx = 0;
                 self.selected_target = InspectorTarget::None;
                 // Animations inside the previous model file are gone.
@@ -470,7 +480,7 @@ impl JoobitzApp {
         self.tex_preview_cache = None;
         self.tex_thumbs.clear();
         self.show_skeleton_fixer = false;
-        self.camera = OrbitCamera::default();
+        self.camera = OrbitCamera { fov_y_rad: self.camera.fov_y_rad, ..OrbitCamera::default() };
         self.status = "Closed all files".into();
     }
 
@@ -1025,6 +1035,96 @@ impl JoobitzApp {
         }
     }
 
+    /// Asks about a new version, unless the user said not to for this one.
+    pub fn offer_update(&mut self) {
+        if let State::Available(new) = &self.updater.state {
+            self.update_popup = self.skipped_version.as_deref() != Some(new.version());
+        }
+    }
+
+    fn show_update_popup(&mut self) {
+        // One question at a time.
+        if !self.update_popup || self.pending.is_some() {
+            return;
+        }
+        let state = self.updater.state.clone();
+        let (title, text) = match &state {
+            State::Available(new) => (
+                format!("Joobitz {} is out!", new.version()),
+                concat!("You have ", env!("CARGO_PKG_VERSION"), ". Do you want to update now?").to_string(),
+            ),
+            State::Installing(new) => (format!("Updating to Joobitz {}", new.version()), "Downloading...".into()),
+            State::Installed(new) => {
+                (format!("Joobitz {} is installed", new.version()), "Restart Joobitz to use it.".into())
+            }
+            State::Failed(error) => ("The update didn't work".into(), error.clone()),
+            State::Unknown | State::Checking | State::UpToDate => {
+                self.update_popup = false;
+                return;
+            }
+        };
+        let ctx = self.ctx.clone();
+        let modal = egui::Modal::new(egui::Id::unique("update_popup"));
+        let modal = modal.frame(egui::Frame::window(&ctx.global_style())).show(&ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading(title);
+            ui.add_space(4.0);
+            ui.label(RichText::new(text).color(tokens::muted()));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| match &state {
+                State::Available(new) => {
+                    if new.can_install() {
+                        if theme::go_button(ui, true, "Update Now", 15.0).clicked() {
+                            self.updater.install(&self.ctx);
+                        }
+                    } else if theme::go_button(ui, true, "Open Download Page", 15.0).clicked() {
+                        self.ctx.open_url(egui::OpenUrl::new_tab(&new.html_url));
+                        self.update_popup = false;
+                    }
+                    if theme::button(ui, "Later").clicked() {
+                        self.update_popup = false;
+                    }
+                    if theme::button(ui, "See What's New").clicked() {
+                        self.ctx.open_url(egui::OpenUrl::new_tab(&new.html_url));
+                    }
+                }
+                State::Installed(_) => {
+                    if theme::go_button(ui, true, "Restart Now", 15.0).clicked() {
+                        self.update_popup = false;
+                        self.request(Action::Restart);
+                    }
+                    if theme::button(ui, "Later").clicked() {
+                        self.update_popup = false;
+                    }
+                }
+                State::Failed(_) => {
+                    if theme::go_button(ui, true, "Open Download Page", 15.0).clicked() {
+                        self.ctx.open_url(egui::OpenUrl::new_tab(update::RELEASES_PAGE));
+                        self.update_popup = false;
+                    }
+                    if theme::button(ui, "Close").clicked() {
+                        self.update_popup = false;
+                    }
+                }
+                _ => {
+                    ui.spinner();
+                }
+            });
+            if let State::Available(new) = &state {
+                ui.add_space(6.0);
+                let mut skip = false;
+                if ui.checkbox(&mut skip, "Don't ask again about this version").clicked() {
+                    self.skipped_version = Some(new.version().to_string());
+                    save_config("skipped_version.json", &self.skipped_version);
+                    self.update_popup = false;
+                }
+            }
+        });
+        if modal.should_close() && !matches!(state, State::Installing(_)) {
+            self.update_popup = false;
+        }
+    }
+
     fn show_updates(&mut self, ui: &mut egui::Ui) {
         const CURRENT: &str = concat!("You have Joobitz ", env!("CARGO_PKG_VERSION"), ".");
         // Long messages wrap instead of making the window wider.
@@ -1332,6 +1432,19 @@ impl JoobitzApp {
                 }
             });
             clicked
+        }
+
+        let offered = self.matching_anim.clone().filter(|path| self.anim_path.as_ref() != Some(path));
+        if let Some(path) = offered.filter(|_| self.model_pkg.is_some()) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            theme::group(ui, "Matching animations".into(), true, |ui| {
+                theme::note(ui, format!("{name} is in the same folder as this model."));
+                ui.add_space(4.0);
+                if theme::go_button(ui, true, "Open Animations", 15.0).on_hover_text(path.display().to_string()).clicked() {
+                    self.open_any_file(&path);
+                }
+                ui.add_space(4.0);
+            });
         }
 
         let filter = self.anim_filter.to_lowercase();
@@ -1729,6 +1842,23 @@ impl JoobitzApp {
                     }
                 },
             );
+            let mut fov = self.camera.fov_y_rad.to_degrees();
+            // Sliders don't move to the next row by themselves.
+            if ui.available_size_before_wrap().x < 210.0 {
+                ui.end_row();
+            }
+            let slider = egui::Slider::new(&mut fov, FOV_RANGE).prefix("FOV ").suffix("°").fixed_decimals(0);
+            let response = ui.add(slider).on_hover_text("Field of view. Double-click for the usual one");
+            if response.double_clicked() {
+                fov = DEFAULT_FOV;
+            }
+            if fov != self.camera.fov_y_rad.to_degrees() {
+                self.camera.fov_y_rad = fov.to_radians();
+            }
+            let done = response.drag_stopped() || response.lost_focus() || response.double_clicked();
+            if done {
+                save_config("fov.json", &fov);
+            }
         });
     }
 
@@ -2030,7 +2160,10 @@ impl eframe::App for JoobitzApp {
         }
 
         self.sound_studio.poll(&ctx, &mut self.audio_player);
-        self.updater.poll();
+        let starting = !self.show_settings;
+        if self.updater.poll() && starting {
+            self.offer_update();
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.exiting {
             let unsaved = DOCUMENTS.iter().any(|&d| self.is_dirty(d));
@@ -2039,7 +2172,7 @@ impl eframe::App for JoobitzApp {
                 self.request(Action::Exit);
             }
         }
-        if self.pending.is_none() {
+        if self.pending.is_none() && !self.update_popup {
             self.handle_shortcuts(&ctx);
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2129,6 +2262,7 @@ impl eframe::App for JoobitzApp {
 
         self.show_settings_window();
         self.show_skeleton_fixer_modal(&ctx);
+        self.show_update_popup();
         self.show_unsaved_prompt();
     }
 }
@@ -2221,6 +2355,20 @@ fn config_path(name: &str) -> Option<PathBuf> {
 
 fn load_config<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_str(&std::fs::read_to_string(config_path(name)?).ok()?).ok()
+}
+
+const FOV_RANGE: std::ops::RangeInclusive<f32> = 10.0..=100.0;
+
+fn load_fov() -> f32 {
+    load_config("fov.json").unwrap_or(DEFAULT_FOV).clamp(*FOV_RANGE.start(), *FOV_RANGE.end())
+}
+
+/// WarioMdl.Nin_NX_NVN.szs -> WarioAnm.Nin_NX_NVN.szs in the same folder, if it is there.
+fn matching_anim(model: &Path) -> Option<PathBuf> {
+    let name = model.file_name()?.to_str()?;
+    let at = name.rfind("Mdl")?;
+    let path = model.with_file_name(format!("{}Anm{}", &name[..at], &name[at + 3..]));
+    path.is_file().then_some(path)
 }
 
 fn load_look() -> Look {

@@ -241,7 +241,8 @@ def export_nsmbu_model(context, filepath: str) -> str:
             tpl_model = next((m for m in tpl_pkg.bfres.models if m.name == arm.name), tpl_pkg.bfres.models[0] if tpl_pkg.bfres.models else None)
 
     # 1. Build Skeleton in Y-up NSMBU DX space
-    bones_list = list(arm.data.bones)
+    # BL_ bones are Blender-only helpers, such as the IK controls
+    bones_list = [b for b in arm.data.bones if not b.name.startswith("BL_")]
     bone_name_to_idx = {b.name: i for i, b in enumerate(bones_list)}
     arm_world = arm.matrix_world
     bone_world_yup = {}
@@ -251,7 +252,7 @@ def export_nsmbu_model(context, filepath: str) -> str:
     bf_bones: List[Bone] = []
     for i, b in enumerate(bones_list):
         w = bone_world_yup[b.name]
-        if b.parent and b.parent.name in bone_world_yup:
+        if b.parent and b.parent.name in bone_name_to_idx:
             local = bone_world_yup[b.parent.name].inverted_safe() @ w
             p_idx = bone_name_to_idx[b.parent.name]
         else:
