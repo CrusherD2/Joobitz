@@ -125,6 +125,7 @@ Visibility tracks can be added from the **Vis & Mat** tab and keyed with `0` (hi
 
 - **Use IK** / **Use FK** switch between the controls and the animation's own keys. The slider of each limb can be keyframed.
 - **Match IK to Animation** starts over from the animation's own keys. Its **Keep Limb Length** option stops legs and arms from stretching while the feet and hands stay in place.
+- **Reset Knees & Elbows** points them the way the animation has them again, and leaves moved feet and hands where they are.
 - **Bake & Remove IK** writes the result into the game's bones in every action that uses the controls, and removes them.
 
 ### Updates

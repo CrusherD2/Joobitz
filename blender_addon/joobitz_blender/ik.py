@@ -32,6 +32,10 @@ CONTROLS_GROUP, HIDDEN_GROUP = "IK Controls", "IK Hidden"
 LINEAR = 1
 # Below this bend, as a part of the limb's length, a limb counts as straight
 STRAIGHT = 0.01
+# From BENT on, the animation alone decides where a knee points. Below it the usual side weighs in,
+# up to SLIGHT, where it decides alone: a leg that is almost straight can lean backward a hair, and
+# taking that as its side would snap the knee backward as soon as the foot is moved
+SLIGHT, BENT = 0.02, 0.04
 # How much the solver bends a straight limb, so that it folds the right way when it is moved
 NUDGE = 0.001
 
@@ -118,6 +122,26 @@ def _bend(root, joint, tip):
 def _across(direction, axis):
     side = direction - axis * direction.dot(axis)
     return side.normalized() if side.length > 1e-6 else axis.orthogonal().normalized()
+
+
+def _side(offset, usual, reach):
+    """Which way the joint of a limb points."""
+    weight = min(max((offset.length / reach - SLIGHT) / (BENT - SLIGHT), 0.0), 1.0)
+    if weight == 0.0:
+        return usual
+    if weight == 1.0:
+        return offset.normalized()
+    return usual.slerp(offset.normalized(), weight, usual).normalized()
+
+
+def _joint(root, tip, lengths, side):
+    """Where the joint of a two-bone limb is, and the point beside it on the line from root to tip."""
+    axis = tip - root
+    a, b = lengths
+    reach = min(max(axis.length, abs(a - b), 1e-6), a + b)
+    along = (a * a - b * b + reach * reach) / (2.0 * reach)
+    foot = root + axis.normalized() * along
+    return foot + side * max(math.sqrt(max(a * a - along * along, 0.0)), (a + b) * NUDGE), foot
 
 
 # ---- Building the rig ----
@@ -420,8 +444,10 @@ def without_ik(arm, which):
             c.mute = mute
 
 
-def match(context, arm, which, keep_length=False):
+def match(context, arm, which, keep_length=False, keep_ends=False):
     """Puts the controls where the animation has the limbs, on every frame of the active action.
+
+    With `keep_ends`, feet and hands stay where their controls are, and only knees and elbows move.
 
     Returns the limbs whose joints are pulled apart by location keys, which this game never does.
     """
@@ -437,7 +463,7 @@ def match(context, arm, which, keep_length=False):
     stretched = []
     try:
         with without_ik(arm, which):
-            fk = _sample(context, arm, frames, names, still)
+            fk = _sample(context, arm, frames, names | {l.control for l in which}, still)
         tracks = {}
 
         def put(bone, prop, value):
@@ -452,6 +478,7 @@ def match(context, arm, which, keep_length=False):
             for world in fk:
                 m = [world[n] for n in limb.bones]
                 root, joint, tip = (x.to_translation() for x in m)
+                turned = m[0].to_3x3().normalized() @ forward
                 lengths = [(joint - root).length, (tip - joint).length]
                 above = world[a.parent.name] if a.parent else None
                 # The game's own squash and stretch uses scale, so only location keys count here
@@ -462,20 +489,25 @@ def match(context, arm, which, keep_length=False):
                         lengths = rest
                         if above:
                             root = above @ (a.parent.matrix_local.inverted() @ a.head_local)
-                place = _basis(pose[limb.control], m[2], None)
-                put(limb.control, "location", place.to_translation())
-                put(limb.control, "rotation_quaternion", place.to_quaternion())
-                put(limb.control, "scale", place.to_scale())
-                offset, axis = _bend(root, joint, tip)
+                if keep_ends:
+                    tip = world[limb.control].to_translation()
+                else:
+                    place = _basis(pose[limb.control], m[2], None)
+                    put(limb.control, "location", place.to_translation())
+                    put(limb.control, "rotation_quaternion", place.to_quaternion())
+                    put(limb.control, "scale", place.to_scale())
+                offset, axis = _bend(m[0].to_translation(), joint, m[2].to_translation())
                 reach = sum(rest)
-                usual = _across(m[0].to_3x3().normalized() @ forward, axis if axis.length else Vector((0, 0, 1)))
-                side = offset.normalized() if offset.length > reach * STRAIGHT else usual
-                spot = Matrix.Translation(joint - offset + side * reach) @ bones[limb.pole].matrix_local.to_3x3().to_4x4()
+                up = Vector((0.0, 0.0, 1.0))
+                side = _side(offset, _across(turned, axis if axis.length else up), reach)
+                line = tip - root
+                side = _across(side, line.normalized() if line.length > 1e-8 else up)
+                knee, beside = _joint(root, tip, lengths, side)
+                spot = Matrix.Translation(beside + side * reach) @ bones[limb.pole].matrix_local.to_3x3().to_4x4()
                 put(limb.pole, "location", _basis(pose[limb.pole], spot, None).to_translation())
 
                 # Start the solver where it should end up, or it may settle on another solution.
                 # A straight limb starts slightly bent, so that it bends the right way when moved.
-                knee = joint - offset + side * max(offset.dot(side), reach * NUDGE)
                 for name, start, end, length, r in zip(limb.solve, (root, knee), (knee, tip), lengths, rest):
                     y = (end - start).normalized()
                     x = _across(side, y)
@@ -682,12 +714,24 @@ class JOOBITZ_OT_ik_match(_IkOperator, bpy.types.Operator):
 
     which: EnumProperty(name="Limbs", items=WHICH, default="BOTH")
     keep_length: BoolProperty(**KEEP_LENGTH)
+    keep_ends: BoolProperty(
+        name="Keep Feet and Hands",
+        description="Leave feet and hands where you have put them, and only place knees and elbows again",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.keep_ends:
+            return "Point knees and elbows the way the animation has them again. Feet and hands stay where you have put them"
+        return cls.bl_description
 
     def run(self, context, arm):
         found = rigged(arm, self.which)
         if not found:
             raise RuntimeError("Those limbs have no IK.")
-        _finish(self, match(context, arm, found, self.keep_length), self.keep_length, f"Matched {_names(found)}")
+        _finish(self, match(context, arm, found, self.keep_length, self.keep_ends), self.keep_length, f"Matched {_names(found)}")
         return {"FINISHED"}
 
 
@@ -781,7 +825,8 @@ def draw(layout, context, arm):
     lost = unmatched(arm)
     if lost:
         box.label(text="The controls don't follow this action yet", icon="ERROR")
-    box.operator(JOOBITZ_OT_ik_match.bl_idname, icon="SNAP_ON")
+    box.operator(JOOBITZ_OT_ik_match.bl_idname, icon="SNAP_ON").keep_ends = False
+    box.operator(JOOBITZ_OT_ik_match.bl_idname, text="Reset Knees & Elbows", icon="LOOP_BACK").keep_ends = True
     row = box.row(align=True)
     on = [arm.pose.bones[l.control].get(MIX, 1.0) for l in have]
     row.operator(JOOBITZ_OT_ik_switch.bl_idname, text="Use IK", depress=min(on) > 0.5).use_ik = True
