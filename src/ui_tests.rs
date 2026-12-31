@@ -195,6 +195,8 @@ fn sounds_play_from_the_list() {
     ui.harness.state_mut().sound_studio.volume = 0.02;
     ui.harness.state_mut().open_any_file(&sound);
     ui.shot("opened");
+    // That work keeps the processor busy, which would make a short sound end between two steps.
+    ui.wait_for("the waves to be named", |app| app.sound_studio.knows_wave_names());
     ui.harness.get_by_role(egui::accesskit::Role::TextInput).focus();
     ui.steps();
     ui.harness.get_by_role(egui::accesskit::Role::TextInput).type_text("SE_VOC_MA_GAME_OVER");
@@ -209,11 +211,50 @@ fn sounds_play_from_the_list() {
     assert!(ui.harness.state().audio_player.is_playing());
     ui.press(Modifiers::COMMAND, Key::R);
     assert!(ui.has("Reloaded Sound.bfsar"));
+    ui.wait_for("the waves to be named", |app| app.sound_studio.knows_wave_names());
+    ui.shot("wave_names");
     ui.click("Wave Archives");
+    ui.harness.get_all_by_label_contains("WARC_").nth(3).unwrap().click();
+    ui.harness.run_steps(60);
+    std::thread::sleep(Duration::from_millis(500));
     ui.shot("wave_archives");
 }
 
 /// Goes through the tabs with the E key, and through the settings.
+#[test]
+fn clicking_beside_the_model_deselects() {
+    use crate::panels::inspector::InspectorTarget;
+    let Some(model) = game_file(MODEL) else { return };
+    let mut ui = Ui::new("deselect");
+    ui.harness.state_mut().open_any_file(&model);
+    ui.click("Skeleton");
+    ui.harness.run_steps(10);
+    ui.harness.get_by_label("spin").click();
+    ui.harness.run_steps(10);
+    ui.shot("selected");
+    let selected = |ui: &Ui| ui.harness.state().selected_target.clone();
+    assert!(matches!(selected(&ui), InspectorTarget::Bone(_)));
+    let view = ui.harness.state().viewport_rect;
+
+    ui.click_at(view.center().x, view.center().y);
+    assert!(matches!(selected(&ui), InspectorTarget::Bone(_)), "a click on the model keeps it");
+
+    let empty = Pos2::new(view.left() + 40.0, view.bottom() - 40.0);
+    ui.harness.hover_at(empty);
+    ui.harness.step();
+    ui.harness.drag_at(empty);
+    ui.harness.step();
+    ui.harness.hover_at(empty + Vec2::new(60.0, 0.0));
+    ui.harness.step();
+    ui.harness.drop_at(empty + Vec2::new(60.0, 0.0));
+    ui.steps();
+    assert!(matches!(selected(&ui), InspectorTarget::Bone(_)), "turning the camera keeps it");
+
+    ui.click_at(empty.x, empty.y);
+    ui.shot("cleared");
+    assert_eq!(selected(&ui), InspectorTarget::None);
+}
+
 #[test]
 fn an_update_is_offered_and_waits_for_unsaved_changes() {
     use crate::update::{State, sample_release};

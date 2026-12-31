@@ -1678,6 +1678,16 @@ impl JoobitzApp {
                 self.camera.zoom(scroll);
             }
         }
+        // A click beside the model lets go of what is selected. Dragging moves the camera instead.
+        if resp.clicked()
+            && self.selected_target != InspectorTarget::None
+            && let (Some(at), Some(rs)) = (resp.interact_pointer_pos(), frame.wgpu_render_state())
+        {
+            let at = (at - rect.min) * ppp;
+            if !self.renderer.is_model_at(&rs.device, &rs.queue, at.x.max(0.0) as u32, at.y.max(0.0) as u32) {
+                self.selected_target = InspectorTarget::None;
+            }
+        }
         view_gizmo::show(ui, rect, &mut self.camera, &mut self.camera_turn);
 
         // The gizmo keeps the right corner.

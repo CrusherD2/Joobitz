@@ -32,7 +32,7 @@ Studio is a native Windows app with a live 3D viewport and a tab each for models
 - Sampler slots keep the `_a0` / `_a1` / `_a2` names and show a texture thumbnail beside each one
 - Preview skeletal, visibility, and texture-pattern animations on a timeline drawn as a course: keyframes are coins, and the end is a pipe when the animation loops or a goal pole when it doesn't
 - Hear every sound in `Sound.bfsar` as the game plays it, see the waves it is made of, and export or replace each one
-- Bulk-export sounds (as heard, or their original waves) and bulk-replace waves from a folder
+- Bulk-export sounds (as heard, or their original waves) and bulk-replace waves from a folder. Waves are named after the sound that plays them, with `_wave1`, `_wave2` and so on when it has several
 - Viewport with an endless floor grid, a clickable axis gizmo, and a skeleton drawn in front of the model
 - Dark and light mode, with the frame in one of four colors, under **File → Settings**
 - **File → Open Recent** remembers the last opened files, and **Close All** closes everything

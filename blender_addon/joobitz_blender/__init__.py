@@ -1,12 +1,20 @@
 bl_info = {
     "name": "Joobitz — NSMBU Deluxe Tools",
     "author": "Joobitz",
-    "version": (0, 2, 0),
+    "version": (0, 2, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Joobitz",
     "description": "Standalone New Super Mario Bros. U Deluxe (.szs / .bfres) model, shader, skeletal, and visibility animation tools",
     "category": "Import-Export",
 }
+
+import sys
+
+# Installing a new version over a running one makes Blender read only this file again. The other
+# modules would stay the old ones until a restart, and keep saving files the old way.
+for _name in [n for n in sys.modules if n.startswith(__name__ + ".")]:
+    globals().pop(_name[len(__name__) + 1:], None)
+    del sys.modules[_name]
 
 import bpy
 from bpy.props import (
