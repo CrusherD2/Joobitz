@@ -7,7 +7,7 @@
 
 use crate::audio_player::{AudioPlayer, Clip};
 use crate::theme::{self, tokens};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use egui::{Key, Modifiers, Pos2, RichText, Sense, Stroke, Vec2};
 use joobitz_formats::audio::bfsar::{BfsarArchive, SoundKind};
 use joobitz_formats::audio::bfwav::BfwavFile;
@@ -106,9 +106,9 @@ pub struct SoundStudioState {
     loading: Option<Receiver<Loaded>>,
     play_when_loaded: bool,
 
-    /// Sounds that play each wave, counted in the background after opening.
-    usage: HashMap<WaveId, Vec<usize>>,
-    usage_result: Option<Receiver<HashMap<WaveId, Vec<usize>>>>,
+    /// Found in the background after opening.
+    uses: Option<Arc<Uses>>,
+    uses_result: Option<Receiver<Uses>>,
 
     job: Option<Job>,
     report: Option<Report>,
@@ -135,8 +135,8 @@ impl Default for SoundStudioState {
             clip_error: None,
             loading: None,
             play_when_loaded: false,
-            usage: HashMap::new(),
-            usage_result: None,
+            uses: None,
+            uses_result: None,
             job: None,
             report: None,
             repeat: false,
@@ -255,8 +255,81 @@ fn archive_name(archive: &BfsarArchive, war: usize) -> String {
     }
 }
 
+/// Which sounds play which waves.
+struct Uses {
+    waves: Vec<Vec<WaveId>>,
+    sounds: HashMap<WaveId, Vec<usize>>,
+}
+
+impl Uses {
+    fn find(archive: &mut BfsarArchive) -> Self {
+        // Read once here, then shared by the threads.
+        for war in 0..archive.wave_archives.len() {
+            let _ = archive.get_war(archive.wave_archives[war].file_id);
+        }
+        let count = archive.sounds.len();
+        let next = AtomicUsize::new(0);
+        let mut waves = vec![Vec::new(); count];
+        std::thread::scope(|scope| {
+            let threads = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 8));
+            let running: Vec<_> = (0..threads)
+                .map(|_| {
+                    let (mut archive, next) = (archive.clone(), &next);
+                    scope.spawn(move || {
+                        let mut found = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Relaxed);
+                            if i >= count {
+                                return found;
+                            }
+                            found.push((i, synth::waves_used(&mut archive, i).unwrap_or_default()));
+                        }
+                    })
+                })
+                .collect();
+            for (i, used) in running.into_iter().flat_map(|t| t.join().unwrap_or_default()) {
+                waves[i] = used;
+            }
+        });
+        let mut sounds: HashMap<WaveId, Vec<usize>> = HashMap::new();
+        for (i, used) in waves.iter().enumerate() {
+            for &id in used {
+                sounds.entry(id).or_default().push(i);
+            }
+        }
+        Self { waves, sounds }
+    }
+
+    /// The sound a wave is named after: the one with the fewest other waves.
+    fn owner(&self, id: WaveId) -> Option<usize> {
+        self.sounds.get(&id)?.iter().copied().min_by_key(|&i| (self.waves[i].len(), i))
+    }
+}
+
+/// Between a sound's name and the number of one of its waves.
+const WAVE_NUMBER: &str = "_wave";
+
 /// The file name (without extension) a wave is exported as, which a folder replace reads back.
-fn wave_name(archive: &BfsarArchive, (war, wave): WaveId) -> String {
+/// Waves have no names of their own, so they go by the sound that plays them.
+fn wave_name(archive: &BfsarArchive, uses: Option<&Uses>, id: WaveId) -> String {
+    uses.and_then(|uses| {
+        let sound = uses.owner(id)?;
+        name_in_sound(archive, sound, &uses.waves[sound], id)
+    })
+    .unwrap_or_else(|| stored_name(archive, id))
+}
+
+fn name_in_sound(archive: &BfsarArchive, sound: usize, waves: &[WaveId], id: WaveId) -> Option<String> {
+    let label = safe_name(&archive.sounds[sound].label);
+    match waves {
+        _ if label.is_empty() => None,
+        [_] => Some(label),
+        _ => Some(format!("{label}{WAVE_NUMBER}{}", waves.iter().position(|&w| w == id)? + 1)),
+    }
+}
+
+/// Where a wave is, for those no sound plays.
+fn stored_name(archive: &BfsarArchive, (war, wave): WaveId) -> String {
     format!("{}_w{wave:03}", safe_name(&archive_name(archive, war)))
 }
 
@@ -351,7 +424,6 @@ fn export_sounds(
     folder: &Path,
     progress: &Progress,
 ) -> Report {
-    let mut waves: Vec<WaveId> = Vec::new();
     let mut report = Report::default();
     let mut written = 0;
     let mut used_names = HashSet::new();
@@ -363,12 +435,17 @@ fn export_sounds(
         let label = archive.sounds[i].label.clone();
         let result = if raw_waves {
             synth::waves_used(archive, i).and_then(|used| {
-                waves.clear();
-                waves.extend(used.into_iter().filter(|&w| seen.insert(w)));
-                for &id in &waves {
+                let before = written;
+                for &id in used.iter().filter(|&&w| seen.insert(w)) {
                     let bytes = decode(archive, id)?.to_wav_bytes();
-                    write_file(&folder.join(format!("{}.wav", wave_name(archive, id))), &bytes)?;
+                    let name = name_in_sound(archive, i, &used, id)
+                        .filter(|name| used_names.insert(name.to_lowercase()))
+                        .unwrap_or_else(|| stored_name(archive, id));
+                    write_file(&folder.join(format!("{name}.wav")), &bytes)?;
                     written += 1;
+                }
+                if written == before && !used.is_empty() {
+                    bail!("its waves were already exported under the name of another sound");
                 }
                 Ok(())
             })
@@ -396,7 +473,15 @@ fn export_sounds(
 }
 
 /// Writes every wave of a wave archive.
-fn export_waves(archive: &mut BfsarArchive, war: usize, folder: &Path, progress: &Progress) -> Report {
+fn export_waves(
+    archive: &mut BfsarArchive,
+    uses: Option<Arc<Uses>>,
+    war: usize,
+    folder: &Path,
+    progress: &Progress,
+) -> Report {
+    let uses = uses.unwrap_or_else(|| Arc::new(Uses::find(archive)));
+    let mut used_names = HashSet::new();
     let mut report = Report::default();
     let mut written = 0;
     let file_id = archive.wave_archives[war].file_id;
@@ -405,7 +490,10 @@ fn export_waves(archive: &mut BfsarArchive, war: usize, folder: &Path, progress:
         if progress.cancel.load(Relaxed) {
             break;
         }
-        let name = wave_name(archive, (war, wave));
+        let mut name = wave_name(archive, Some(&uses), (war, wave));
+        if !used_names.insert(name.to_lowercase()) {
+            name = stored_name(archive, (war, wave));
+        }
         let result = decode(archive, (war, wave))
             .and_then(|w| write_file(&folder.join(format!("{name}.wav")), &w.to_wav_bytes()));
         match result {
@@ -437,7 +525,18 @@ fn replace_from_files(mut archive: BfsarArchive, files: &[PathBuf], progress: &P
         let named_wave = stem
             .rsplit_once("_w")
             .and_then(|(war, wave)| Some((names.get(war)?, wave.parse::<usize>().ok()?)));
-        let target = if let Some((wars, wave)) = named_wave {
+        let numbered = stem
+            .rsplit_once(WAVE_NUMBER)
+            .and_then(|(sound, number)| Some((*sounds.get(sound)?, number.parse::<usize>().ok()?)));
+        let target = if let Some((i, number)) = numbered.filter(|_| !sounds.contains_key(&stem)) {
+            match synth::waves_used(&mut archive, i) {
+                Ok(waves) => number
+                    .checked_sub(1)
+                    .and_then(|n| waves.get(n).copied())
+                    .ok_or_else(|| format!("the sound has {} waves, not {number}", waves.len())),
+                Err(e) => Err(format!("{e:#}")),
+            }
+        } else if let Some((wars, wave)) = named_wave {
             match wars.as_slice() {
                 [war] => Ok((*war, wave)),
                 _ => Err("several wave archives have this name".to_string()),
@@ -535,16 +634,10 @@ impl SoundStudioState {
         let repaint = ctx.clone();
         let (send, receive) = channel();
         std::thread::spawn(move || {
-            let mut usage: HashMap<WaveId, Vec<usize>> = HashMap::new();
-            for i in 0..worker.sounds.len() {
-                for id in synth::waves_used(&mut worker, i).unwrap_or_default() {
-                    usage.entry(id).or_default().push(i);
-                }
-            }
-            let _ = send.send(usage);
+            let _ = send.send(Uses::find(&mut worker));
             repaint.request_repaint();
         });
-        self.usage_result = Some(receive);
+        self.uses_result = Some(receive);
 
         let same_file = old_path.as_ref() == Some(&archive.path);
         let selection = selection.filter(|s| match *s {
@@ -677,14 +770,14 @@ impl SoundStudioState {
                 }
             }
         }
-        if let Some(receiver) = &self.usage_result {
+        if let Some(receiver) = &self.uses_result {
             match receiver.try_recv() {
-                Ok(usage) => {
-                    self.usage = usage;
-                    self.usage_result = None;
+                Ok(uses) => {
+                    self.uses = Some(Arc::new(uses));
+                    self.uses_result = None;
                 }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.usage_result = None,
+                Err(TryRecvError::Disconnected) => self.uses_result = None,
             }
         }
         if let Some(job) = &self.job {
@@ -722,14 +815,35 @@ impl SoundStudioState {
 
     // ----- Export, replace and save -----
 
+    #[cfg(test)]
+    pub fn knows_wave_names(&self) -> bool {
+        self.uses.is_some()
+    }
+
+    /// What a wave is called here: after the selected sound if it plays it.
+    fn wave_name(&self, id: WaveId) -> String {
+        let Some(archive) = &self.archive else { return String::new() };
+        if let Some(Selection::Sound(i)) = self.selection {
+            let waves: Vec<WaveId> = self.rows.iter().map(|r| r.id).collect();
+            if let Some(name) = name_in_sound(archive, i, &waves, id).filter(|_| waves.contains(&id)) {
+                return name;
+            }
+        }
+        wave_name(archive, self.uses.as_deref(), id)
+    }
+
     fn export_source(&mut self, source: Source) {
+        let name = match source {
+            Source::Wave(id) => self.wave_name(id),
+            Source::Sound(_) => String::new(),
+        };
         let Some(archive) = &mut self.archive else { return };
         let (name, bytes) = match source {
             Source::Sound(i) => (
                 safe_name(&archive.sounds[i].label),
                 synth::render(archive, i).map(|s| s.to_wav_bytes()),
             ),
-            Source::Wave(id) => (wave_name(archive, id), decode(archive, id).map(|w| w.to_wav_bytes())),
+            Source::Wave(id) => (name, decode(archive, id).map(|w| w.to_wav_bytes())),
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,
@@ -757,6 +871,7 @@ impl SoundStudioState {
         else {
             return;
         };
+        let name = self.wave_name(id);
         let Some(archive) = &mut self.archive else { return };
         let file_id = archive.wave_archives[id.0].file_id;
         let result = std::fs::read(&path)
@@ -765,8 +880,7 @@ impl SoundStudioState {
         match result {
             Ok(()) => {
                 self.status_msg = format!(
-                    "Replaced {} with {}. Save (Ctrl+S) to write it to the file.",
-                    wave_name(archive, id),
+                    "Replaced {name} with {}. Save (Ctrl+S) to write it to the file.",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 );
                 player.stop();
@@ -1194,7 +1308,7 @@ impl SoundStudioState {
             Selection::WaveArchive(i) => (archive_name(archive, i), "Wave archive".to_string()),
         };
         let title = match self.clip.as_ref().map(|c| c.source) {
-            Some(Source::Wave(id)) => wave_name(archive, id),
+            Some(Source::Wave(id)) => self.wave_name(id),
             _ => title,
         };
         let height = (area.height() * 0.45).clamp(110.0, 300.0);
@@ -1334,7 +1448,7 @@ impl SoundStudioState {
         }
 
         let target = self.replace_target();
-        let details = 218.0;
+        let details = 242.0;
         let list = egui::ScrollArea::vertical().id_salt("wave_rows").auto_shrink(false);
         list.max_height((ui.available_height() - details).max(60.0)).show_rows(
             ui,
@@ -1346,7 +1460,7 @@ impl SoundStudioState {
                         Ok(info) => format!("{:.2} s", info.seconds),
                         Err(_) => "Can't be read".into(),
                     };
-                    let name = wave_name(archive, row.id);
+                    let name = self.wave_name(row.id);
                     let selected = source == Some(Source::Wave(row.id));
                     let entry = theme::Row { name: &name, note: &note, selected, ..Default::default() };
                     if entry.show(ui).clicked() {
@@ -1381,8 +1495,9 @@ impl SoundStudioState {
                     ui.label(RichText::new(e).color(tokens::error()));
                 }
             }
-            if self.usage_result.is_none() {
-                let users = self.usage.get(&row.id).map_or(&[][..], Vec::as_slice);
+            fact(ui, "Stored as", &stored_name(archive, row.id), tokens::muted());
+            if let Some(uses) = &self.uses {
+                let users = uses.sounds.get(&row.id).map_or(&[][..], Vec::as_slice);
                 let used = match users.len() {
                     0 => "Nothing".into(),
                     1 => "1 sound".into(),
@@ -1427,8 +1542,9 @@ impl SoundStudioState {
                     if theme::button_enabled(ui, idle && !self.rows.is_empty(), "Export All Waves...").clicked()
                         && let Some(folder) = pick_folder()
                     {
+                        let uses = self.uses.clone();
                         self.start_job("Exporting waves".into(), self.rows.len(), &ctx, move |mut archive, progress| {
-                            export_waves(&mut archive, war, &folder, progress)
+                            export_waves(&mut archive, uses, war, &folder, progress)
                         });
                     }
                 });
@@ -1492,13 +1608,39 @@ mod tests {
 
         let report = export_sounds(&mut archive, &sounds, true, &raw, &Progress::default());
         println!("{} {:?}", report.summary, report.problems);
-        assert!(count(&raw) > 0 && report.problems.is_empty());
+        assert!(count(&raw) > 0);
+        assert!(report.problems.keys().all(|p| p.contains("already exported")));
+        assert!(raw.join("SE_VOC_LEM_JUMP.wav").exists() || sound_files_in(&raw).unwrap().iter().all(|f| {
+            f.file_name().unwrap().to_string_lossy().starts_with("SE_VOC_LEM_")
+        }));
 
         let files = sound_files_in(&raw).unwrap();
         let report = replace_from_files(archive.clone(), &files, &Progress::default());
         println!("{} {:?}", report.summary, report.problems);
         assert!(report.problems.is_empty());
         assert!(report.archive.unwrap().is_dirty() && !archive.is_dirty());
+
+        // Every wave of an archive gets its own name, and each name leads back to its wave.
+        let start = std::time::Instant::now();
+        let uses = Arc::new(Uses::find(&mut archive));
+        println!("found the uses in {:?}", start.elapsed());
+        let war = uses.waves[sounds[0]].first().or(uses.waves[sounds[1]].first()).unwrap().0;
+        let whole = folder.join("whole");
+        std::fs::create_dir_all(&whole).unwrap();
+        let report = export_waves(&mut archive, Some(uses.clone()), war, &whole, &Progress::default());
+        let files = sound_files_in(&whole).unwrap();
+        println!("{} {:?} {:?}", report.summary, report.problems, &files[..5.min(files.len())]);
+        let failed: usize = report.problems.values().map(Vec::len).sum();
+        let file_id = archive.wave_archives[war].file_id;
+        assert_eq!(files.len() + failed, archive.get_war(file_id).unwrap().waves.len());
+        let report = replace_from_files(archive.clone(), &files, &Progress::default());
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let mut replaced = report.archive.unwrap();
+        for wave in 0..files.len() {
+            let (old, new) = (decode(&mut archive, (war, wave)), decode(&mut replaced, (war, wave)));
+            let (Ok(old), Ok(new)) = (old, new) else { continue };
+            assert_eq!(old.channels[0].len(), new.channels[0].len(), "wave {wave} went elsewhere");
+        }
 
         let files = sound_files_in(&heard).unwrap();
         let report = replace_from_files(archive, &files, &Progress::default());

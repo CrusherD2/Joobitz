@@ -1,10 +1,54 @@
 """High-level NSMBU Deluxe package (.Nin_NX_NVN.szs / .sarc / .bfres) loader & saver."""
 
 import os
+from collections import OrderedDict
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from . import anim_patch, bfres, sarc, yaz0
+
+
+# Unpacked contents of the files used last, as unpacking takes most of the time of opening one.
+# Each entry holds the file's date and size, to notice when something else changed it.
+_unpacked = OrderedDict()
+_KEEP_FILES = 4
+_KEEP_BYTES = 200 << 20
+
+
+def _stamp(path: Path) -> tuple:
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _remember(path: Path, stamp: tuple, raw: bytes) -> None:
+    key = os.path.abspath(path)
+    _unpacked.pop(key, None)
+    _unpacked[key] = (stamp, raw)
+    while len(_unpacked) > _KEEP_FILES or (
+        len(_unpacked) > 1 and sum(len(r) for _, r in _unpacked.values()) > _KEEP_BYTES
+    ):
+        _unpacked.popitem(last=False)
+
+
+def read_unpacked(path) -> Tuple[bytes, bool]:
+    """A file's contents without its Yaz0 packing, and whether it had one."""
+    path = Path(path)
+    stamp = _stamp(path)
+    known = _unpacked.get(os.path.abspath(path))
+    if known and known[0] == stamp:
+        _unpacked.move_to_end(os.path.abspath(path))
+        return known[1], True
+    data = path.read_bytes()
+    if not yaz0.is_yaz0(data):
+        return data, False
+    raw = yaz0.decompress(data)
+    _remember(path, stamp, raw)
+    return raw, True
+
+
+def _write_packed(path: Path, raw: bytes) -> None:
+    _write_atomic(path, yaz0.compress(raw))
+    _remember(path, _stamp(path), raw)
 
 
 class NsmbuPackage:
@@ -23,8 +67,10 @@ class NsmbuPackage:
     @classmethod
     def from_bytes(cls, data: bytes, filename: str = "model.szs") -> "NsmbuPackage":
         is_szs = yaz0.is_yaz0(data)
-        raw = yaz0.decompress(data) if is_szs else data
+        return cls._from_raw(yaz0.decompress(data) if is_szs else data, is_szs, filename)
 
+    @classmethod
+    def _from_raw(cls, raw: bytes, is_szs: bool, filename: str) -> "NsmbuPackage":
         if sarc.is_sarc(raw):
             arc = sarc.SarcArchive.from_bytes(raw)
             bfres_entry = None
@@ -47,8 +93,8 @@ class NsmbuPackage:
 
     @classmethod
     def open_file(cls, path: str) -> "NsmbuPackage":
-        p = Path(path)
-        return cls.from_bytes(p.read_bytes(), filename=p.name)
+        raw, is_szs = read_unpacked(path)
+        return cls._from_raw(raw, is_szs, Path(path).name)
 
     def to_bytes(self, compress_szs: Optional[bool] = None) -> bytes:
         bfres_bytes = bfres.write_bfres(self.bfres)
@@ -76,7 +122,11 @@ class NsmbuPackage:
             stem = p.name.split(".")[0]
             self.sarc_archive = sarc.SarcArchive(entries=[(f"{stem}.bfres", b"")])
             self.bfres_entry_name = f"{stem}.bfres"
-        _write_atomic(p, self.to_bytes(compress_szs=use_szs))
+        raw = self.to_bytes(compress_szs=False)
+        if use_szs:
+            _write_packed(p, raw)
+        else:
+            _write_atomic(p, raw)
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -88,8 +138,7 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 def save_animations_into(src: str, dst: str, skeletal=(), material=(), bone_vis=()) -> None:
     """Copies `src` to `dst` with these animations replaced or added; all else stays untouched."""
-    data = Path(src).read_bytes()
-    raw = yaz0.decompress(data) if yaz0.is_yaz0(data) else data
+    raw, _ = read_unpacked(src)
     arc = sarc.SarcArchive.from_bytes(raw) if sarc.is_sarc(raw) else None
     entry = next((n for n, d in arc.entries if d[:4] == b"FRES"), None) if arc else None
     if arc and entry is None:
@@ -99,5 +148,6 @@ def save_animations_into(src: str, dst: str, skeletal=(), material=(), bone_vis=
     if p.suffix.lower() == ".szs":
         arc = arc or sarc.SarcArchive()
         arc.set(entry or f"{p.name.split('.')[0]}.bfres", out)
-        out = yaz0.compress(arc.to_bytes())
-    _write_atomic(p, out)
+        _write_packed(p, arc.to_bytes())
+    else:
+        _write_atomic(p, out)

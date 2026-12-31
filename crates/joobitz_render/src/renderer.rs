@@ -178,6 +178,7 @@ pub struct ViewportRenderer {
     loaded_head_model_index: Option<usize>,
     color_tex: Option<wgpu::Texture>,
     color_view: Option<wgpu::TextureView>,
+    depth_tex: Option<wgpu::Texture>,
     depth_view: Option<wgpu::TextureView>,
     size: (u32, u32),
     pub clear_color: [f64; 3],
@@ -477,6 +478,7 @@ impl ViewportRenderer {
             loaded_head_model_index: None,
             color_tex: None,
             color_view: None,
+            depth_tex: None,
             depth_view: None,
             size: (0, 0),
             clear_color: [0.145, 0.153, 0.176],
@@ -589,14 +591,58 @@ impl ViewportRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let depth_view = depth_tex.create_view(&Default::default());
         self.color_tex = Some(color_tex);
         self.color_view = Some(color_view);
+        self.depth_tex = Some(depth_tex);
         self.depth_view = Some(depth_view);
         true
+    }
+
+    /// Whether the model covers this pixel in the picture last drawn. See-through parts don't count.
+    pub fn is_model_at(&self, device: &wgpu::Device, queue: &wgpu::Queue, x: u32, y: u32) -> bool {
+        let Some(depth) = &self.depth_tex else { return false };
+        let (width, height) = self.size;
+        if x >= width || y >= height {
+            return false;
+        }
+        // A depth texture can only be copied whole.
+        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("depth_readback"),
+            size: u64::from(row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: depth,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::DepthOnly,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        queue.submit([encoder.finish()]);
+        let at = u64::from(y) * u64::from(row) + u64::from(x) * 4;
+        // Mapped ranges start at multiples of 8.
+        let start = at & !7;
+        let slice = buffer.slice(start..start + 8);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+            return false;
+        }
+        let Ok(bytes) = slice.get_mapped_range() else { return false };
+        let at = (at - start) as usize;
+        f32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) < 1.0
     }
 
     pub fn color_view(&self) -> Option<&wgpu::TextureView> {
