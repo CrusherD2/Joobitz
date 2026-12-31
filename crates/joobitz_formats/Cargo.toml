@@ -1,0 +1,16 @@
+[package]
+name = "joobitz_formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nintendo Switch NSMBU Deluxe binary formats: Yaz0, SARC, BFRES v8, BNTX, BFSHA, BFSAR/BFWAR/BFWAV"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+glam.workspace = true
+half.workspace = true
+image.workspace = true
+image_dds.workspace = true
+tegra_swizzle.workspace = true
+rayon.workspace = true

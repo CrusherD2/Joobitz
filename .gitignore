@@ -1,0 +1,6 @@
+/target
+**/*.pyc
+**/__pycache__/
+.pytest_cache/
+*.blend1
+*.tmp
