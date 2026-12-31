@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/joobitz_formats",
+    "crates/joobitz_render",
+    "crates/joobitz_cli",
+]
+default-members = [".", "crates/joobitz_cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Joobitz — New Super Mario Bros. U Deluxe model, shader, animation, and audio studio"
+
+[workspace.dependencies]
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive", "alloc"] }
+serde_json = "1.0"
+glam = { version = "0.34.3", features = ["bytemuck", "serde"] }
+half = "2.7"
+image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "bmp", "tga", "dds", "webp", "rayon"] }
+image_dds = "0.7.2"
+tegra_swizzle = "0.4.0"
+rayon = "1.12.0"
+wgpu = "30.0.1"
+egui = { version = "0.37.0", default-features = false, features = ["bytemuck", "default_fonts"] }
+egui-wgpu = "0.37.0"
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "wgpu"] }
+rfd = "0.18.0"
+cpal = "0.17.3"
+bytemuck = { version = "1.22", features = ["derive"] }
+joobitz_formats = { path = "crates/joobitz_formats" }
+joobitz_render = { path = "crates/joobitz_render" }
+
+[package]
+name = "joobitz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+joobitz_formats.workspace = true
+joobitz_render.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+image.workspace = true
+wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+cpal.workspace = true
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.image_dds]
+opt-level = 2
+[profile.dev.package.tegra_swizzle]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
