@@ -2,6 +2,8 @@
 //! middle, what is selected on the right, and the timeline below.
 
 use crate::audio_player::AudioPlayer;
+use crate::forms::{self, Flower, Form, Hero};
+use crate::game_art::{self, Icons};
 use crate::icons;
 use crate::panels::course::{self, Coins};
 use crate::panels::inspector::{self, InspectorActions, InspectorTarget};
@@ -21,6 +23,7 @@ use joobitz_formats::NsmbuPackage;
 use joobitz_render::{DEFAULT_FOV, OrbitCamera, RenderOptions, ShadingMode, ViewportRenderer};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTab {
@@ -103,6 +106,8 @@ pub struct JoobitzApp {
     active_fmaa: Option<(bool, usize)>,
     active_fbvs: Option<(bool, usize)>,
     pub anim_frame: f32,
+    /// The color and power-up the character is shown in.
+    pub form: Form,
     anim_playing: bool,
     anim_fps: f32,
     last_frame_time: Option<std::time::Instant>,
@@ -138,6 +143,8 @@ pub struct JoobitzApp {
     tex_thumbs: HashMap<String, TextureHandle>,
     tex_thumbs_dirty: bool,
     logo_tex: Option<TextureHandle>,
+    icon_set: Icons,
+    loading_art: Option<Receiver<(PathBuf, anyhow::Result<Icons>)>>,
     coins: Coins,
     /// When the tab last changed, for its block to jump.
     tab_bumped: f64,
@@ -183,7 +190,8 @@ impl JoobitzApp {
         let logo_tex = image::load_from_memory(crate::LOGO_PNG_BYTES)
             .ok()
             .map(|img| {
-                let rgba = img.to_rgba8();
+                // Close to the size it is drawn at, which looks smoother.
+                let rgba = img.resize(96, 96, image::imageops::FilterType::Triangle).to_rgba8();
                 let (w, h) = rgba.dimensions();
                 let color_img =
                     ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
@@ -216,6 +224,7 @@ impl JoobitzApp {
             active_fmaa: None,
             active_fbvs: None,
             anim_frame: 0.0,
+            form: Form::default(),
             anim_playing: false,
             anim_fps: 60.0,
             last_frame_time: None,
@@ -243,6 +252,8 @@ impl JoobitzApp {
             tex_thumbs: HashMap::new(),
             tex_thumbs_dirty: false,
             logo_tex,
+            icon_set: Icons::own(&cc.egui_ctx),
+            loading_art: None,
             coins: Coins::default(),
             tab_bumped: f64::NEG_INFINITY,
             viewport_rect: Rect::NOTHING,
@@ -263,6 +274,10 @@ impl JoobitzApp {
             status: "Open a model, animation or sound file to start (Ctrl+O)".into(),
         };
 
+        let menus = load_config::<PathBuf>("game_menus.json").filter(|path| path.is_file());
+        if let Some(menus) = menus.or_else(|| app.recent_files.iter().find_map(|f| game_art::find_menus(f))) {
+            app.load_game_art(menus);
+        }
         if let Some(path) = initial_file {
             app.open_any_file(&path);
         }
@@ -354,6 +369,7 @@ impl JoobitzApp {
     fn set_model_package(&mut self, package: NsmbuPackage) {
         self.model_pkg = Some(package);
         self.model_dirty = false;
+        self.form = Form::default();
         self.tex_preview_cache = None;
         self.tex_thumbs.clear();
         self.tex_thumbs_dirty = true;
@@ -543,6 +559,34 @@ impl JoobitzApp {
         self.recent_files.insert(0, pb);
         self.recent_files.truncate(12);
         save_recent_files(&self.recent_files);
+        if !self.icon_set.from_game && self.loading_art.is_none() {
+            if let Some(menus) = game_art::find_menus(path) {
+                self.load_game_art(menus);
+            }
+        }
+    }
+
+    pub fn load_game_art(&mut self, menus: PathBuf) {
+        self.loading_art = Some(game_art::load(menus, self.ctx.clone()));
+    }
+
+    #[cfg(test)]
+    pub fn has_game_art(&self) -> bool {
+        self.icon_set.from_game
+    }
+
+    fn receive_game_art(&mut self) {
+        let Some((menus, art)) = self.loading_art.as_ref().and_then(|loading| loading.try_recv().ok()) else {
+            return;
+        };
+        self.loading_art = None;
+        match art {
+            Ok(art) => {
+                self.icon_set = art;
+                save_config("game_menus.json", &menus);
+            }
+            Err(e) => self.status = format!("Couldn't use the game's icons: {e:#}"),
+        }
     }
 
     fn refresh_tex_thumbs(&mut self, ctx: &egui::Context) {
@@ -864,9 +908,9 @@ impl JoobitzApp {
         ui.scope_builder(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)), |ui| {
             if let Some(logo) = &self.logo_tex {
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
-                ui.painter().circle(rect.center(), 22.0, Color32::WHITE, Stroke::new(3.0, tokens::line()));
                 let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                ui.painter().image(logo.id(), rect.shrink(6.0), uv, Color32::WHITE);
+                ui.painter().image(logo.id(), rect, uv, Color32::WHITE);
+                ui.painter().circle_stroke(rect.center(), 22.5, Stroke::new(3.0, tokens::line()));
                 response.on_hover_text(concat!("Joobitz ", env!("CARGO_PKG_VERSION")));
             }
             let left = ui.available_rect_before_wrap();
@@ -1025,6 +1069,9 @@ impl JoobitzApp {
                     }
                 });
                 ui.add_space(8.0);
+                theme::section_heading(ui, "Icons");
+                self.show_game_art(ui);
+                ui.add_space(8.0);
                 theme::section_heading(ui, "Updates");
                 self.show_updates(ui);
                 ui.add_space(4.0);
@@ -1033,6 +1080,21 @@ impl JoobitzApp {
         if look != self.look {
             self.set_look(look);
         }
+    }
+
+    fn show_game_art(&mut self, ui: &mut egui::Ui) {
+        ui.label(match (&self.loading_art, self.icon_set.from_game) {
+            (Some(_), _) => "Reading them from your game files...",
+            (None, true) => "These are the game's, read from your files.",
+            (None, false) => "These come with Joobitz. If you have the game's files, you can use\nits icons instead: choose Layout.pack in the Pack folder of its romfs.",
+        });
+        ui.add_enabled_ui(self.loading_art.is_none(), |ui| {
+            if ui.button("Choose Layout.pack...").clicked() {
+                if let Some(menus) = rfd::FileDialog::new().add_filter("Game menus", &["pack"]).pick_file() {
+                    self.load_game_art(menus);
+                }
+            }
+        });
     }
 
     /// Asks about a new version, unless the user said not to for this one.
@@ -1741,7 +1803,12 @@ impl JoobitzApp {
                 _ => None,
             };
 
+            let looks = self.model_pkg.as_ref().map_or_else(Vec::new, |pkg| {
+                let model = pkg.bfres.models.get(self.selected_model_idx).map_or("", |m| m.name.as_str());
+                forms::hero(&pkg.bfres).map_or_else(Vec::new, |_| forms::looks(&pkg.bfres, model, self.form))
+            });
             let ropts = RenderOptions {
+                looks: &looks,
                 shading: self.shading,
                 show_grid: self.show_grid,
                 show_skeleton: self.show_skeleton,
@@ -1806,6 +1873,61 @@ impl JoobitzApp {
         // The gizmo keeps the right corner.
         let tools = Rect::from_min_max(rect.min + Vec2::new(16.0, 14.0), rect.max - Vec2::new(110.0, 14.0));
         ui.scope_builder(UiBuilder::new().max_rect(tools), |ui| self.show_viewport_tools(ui));
+        self.show_forms(ui, rect);
+    }
+
+    /// Buttons to see the character in its other colors.
+    fn show_forms(&mut self, ui: &mut egui::Ui, viewport: Rect) {
+        let Some(bfres) = self.model_pkg.as_ref().map(|p| &p.bfres) else { return };
+        let Some(hero) = forms::hero(bfres) else { return };
+        let Some(model) = bfres.models.get(self.selected_model_idx) else { return };
+        let has_flowers = forms::has_flowers(&model.name);
+        let pictures = &self.icon_set.forms;
+        let form = &mut self.form;
+        const SPACE: f32 = 7.0;
+        const GROUPS: f32 = 18.0;
+        const BUTTON: f32 = 46.0;
+        let heroes = if hero == Hero::Toads { 2.0 } else { 1.0 };
+        let width = (heroes + 2.0) * BUTTON + heroes * SPACE + GROUPS;
+        let row = Rect::from_center_size(
+            Pos2::new(viewport.center().x, viewport.bottom() - 18.0 - 0.5 * BUTTON),
+            Vec2::new(width, BUTTON),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = SPACE;
+            if hero == Hero::Toads {
+                for (yellow, picture, name) in
+                    [(false, &pictures.blue_toad, "Blue Toad"), (true, &pictures.yellow_toad, "Yellow Toad")]
+                {
+                    let response = theme::picture_button(ui, form.yellow == yellow, true, picture, name);
+                    if response.on_hover_text(format!("Show the {name} colors")).clicked() {
+                        form.yellow = yellow;
+                    }
+                }
+            } else {
+                let (picture, name) = match hero {
+                    Hero::Mario => (&pictures.mario, "Mario"),
+                    Hero::Luigi => (&pictures.luigi, "Luigi"),
+                    _ => (&pictures.toadette, "Toadette"),
+                };
+                let base = form.flower.is_none() || !has_flowers;
+                if theme::picture_button(ui, base, true, picture, name).on_hover_text("Show the usual colors").clicked() {
+                    form.flower = None;
+                }
+            }
+            ui.add_space(GROUPS - SPACE);
+            for (flower, picture, name) in
+                [(Flower::Fire, &pictures.fire, "Fire Flower"), (Flower::Ice, &pictures.ice, "Ice Flower")]
+            {
+                let on = has_flowers && form.flower == Some(flower);
+                let response = theme::picture_button(ui, on, has_flowers, picture, name)
+                    .on_hover_text(format!("Show the {name} colors. Click again for the usual ones"))
+                    .on_disabled_hover_text("This suit has no fire or ice colors");
+                if response.clicked() {
+                    form.flower = if on { None } else { Some(flower) };
+                }
+            }
+        });
     }
 
     fn show_viewport_tools(&mut self, ui: &mut egui::Ui) {
@@ -1993,7 +2115,7 @@ impl JoobitzApp {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let looping = anim.as_ref().is_some_and(|a| a.1);
                     let coins = anim.is_some().then_some(&self.coins);
-                    if course::show(ui, &mut self.anim_frame, last, looping, coins).changed() {
+                    if course::show(ui, &mut self.anim_frame, last, looping, coins, &self.icon_set).changed() {
                         self.anim_playing = false;
                     }
                 });
@@ -2186,7 +2308,8 @@ impl eframe::App for JoobitzApp {
             self.open_any_file(&p);
         }
 
-        theme::paint_frame(ui.painter(), ui.max_rect());
+        self.receive_game_art();
+        theme::paint_frame(ui.painter(), ui.max_rect(), &self.icon_set.pattern);
         let gap = theme::GAP;
         let bare = egui::Frame::NONE;
         let fixed = |panel: Panel, size: f32| panel.resizable(false).show_separator_line(false).exact_size(size);

@@ -30,6 +30,9 @@ pub enum BntxFormat {
     Bc5Snorm,
     Bc7Unorm,
     Bc7Srgb,
+    /// Can only be read.
+    Astc4x4Unorm,
+    Astc4x4Srgb,
     Unknown(u32),
 }
 
@@ -52,6 +55,8 @@ impl BntxFormat {
             0x1E02 => Self::Bc5Snorm,
             0x2001 => Self::Bc7Unorm,
             0x2006 => Self::Bc7Srgb,
+            0x2D01 => Self::Astc4x4Unorm,
+            0x2D06 => Self::Astc4x4Srgb,
             other => Self::Unknown(other),
         }
     }
@@ -74,6 +79,8 @@ impl BntxFormat {
             Self::Bc5Snorm => 0x1E02,
             Self::Bc7Unorm => 0x2001,
             Self::Bc7Srgb => 0x2006,
+            Self::Astc4x4Unorm => 0x2D01,
+            Self::Astc4x4Srgb => 0x2D06,
             Self::Unknown(v) => v,
         }
     }
@@ -96,6 +103,8 @@ impl BntxFormat {
             Self::Bc5Snorm => "BC5_SNORM",
             Self::Bc7Unorm => "BC7_UNORM",
             Self::Bc7Srgb => "BC7_SRGB",
+            Self::Astc4x4Unorm => "ASTC_4x4_UNORM",
+            Self::Astc4x4Srgb => "ASTC_4x4_SRGB",
             Self::Unknown(_) => "UNKNOWN",
         }
     }
@@ -103,7 +112,12 @@ impl BntxFormat {
     pub fn is_srgb(self) -> bool {
         matches!(
             self,
-            Self::R8G8B8A8Srgb | Self::Bc1Srgb | Self::Bc2Srgb | Self::Bc3Srgb | Self::Bc7Srgb
+            Self::R8G8B8A8Srgb
+                | Self::Bc1Srgb
+                | Self::Bc2Srgb
+                | Self::Bc3Srgb
+                | Self::Bc7Srgb
+                | Self::Astc4x4Srgb
         )
     }
 
@@ -122,7 +136,9 @@ impl BntxFormat {
             | Self::Bc5Unorm
             | Self::Bc5Snorm
             | Self::Bc7Unorm
-            | Self::Bc7Srgb => Some((BlockDim::block_4x4(), 16)),
+            | Self::Bc7Srgb
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4Srgb => Some((BlockDim::block_4x4(), 16)),
             Self::Unknown(_) => None,
         }
     }
@@ -145,7 +161,7 @@ impl BntxFormat {
             Self::Bc5Snorm => Some(ImageFormat::BC5RgSnorm),
             Self::Bc7Unorm => Some(ImageFormat::BC7RgbaUnorm),
             Self::Bc7Srgb => Some(ImageFormat::BC7RgbaUnormSrgb),
-            Self::Unknown(_) => None,
+            Self::Astc4x4Unorm | Self::Astc4x4Srgb | Self::Unknown(_) => None,
         }
     }
 
@@ -187,6 +203,37 @@ pub struct BntxTexture {
 impl BntxTexture {
     /// Decodes mip 0 (layer 0) into an RGBA8 image for preview or PNG export.
     pub fn decode_rgba8(&self) -> Result<RgbaImage> {
+        let mut pixels = match self.format {
+            BntxFormat::Astc4x4Unorm | BntxFormat::Astc4x4Srgb => self.decode_astc()?,
+            _ => self.decode_dds()?,
+        };
+        // Apply BNTX channel swizzle if non-identity ([2,3,4,5]).
+        if self.channel_types != [2, 3, 4, 5] {
+            for px in pixels.chunks_exact_mut(4) {
+                let src = [0u8, 255u8, px[0], px[1], px[2], px[3]];
+                for c in 0..4 {
+                    let sel = self.channel_types[c] as usize;
+                    px[c] = src.get(sel).copied().unwrap_or(px[c]);
+                }
+            }
+        }
+        // Slice only layer 0, mip 0.
+        pixels.truncate((self.width as usize) * (self.height as usize) * 4);
+        RgbaImage::from_raw(self.width, self.height, pixels).context("decoded RGBA8 dimensions mismatch")
+    }
+
+    fn decode_astc(&self) -> Result<Vec<u8>> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let needed = width.div_ceil(4) * height.div_ceil(4) * 16;
+        anyhow::ensure!(self.linear_data.len() >= needed, "texture {:?} is cut short", self.name);
+        let mut pixels = vec![0u32; width * height];
+        texture2ddecoder::decode_astc_4_4(&self.linear_data, width, height, &mut pixels)
+            .map_err(|e| anyhow::anyhow!("failed to decode BNTX texture {:?}: {e}", self.name))?;
+        // Blue first.
+        Ok(pixels.into_iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]).collect())
+    }
+
+    fn decode_dds(&self) -> Result<Vec<u8>> {
         let fmt = self
             .format
             .to_image_dds()
@@ -200,26 +247,10 @@ impl BntxTexture {
             image_format: fmt,
             data: self.linear_data.as_slice(),
         };
-        let mut rgba = surface
+        let rgba = surface
             .decode_rgba8()
             .with_context(|| format!("failed to decode BNTX texture {:?}", self.name))?;
-        // Apply BNTX channel swizzle if non-identity ([2,3,4,5]).
-        let mut pixels = rgba.data;
-        if self.channel_types != [2, 3, 4, 5] {
-            for px in pixels.chunks_exact_mut(4) {
-                let src = [0u8, 255u8, px[0], px[1], px[2], px[3]];
-                for c in 0..4 {
-                    let sel = self.channel_types[c] as usize;
-                    px[c] = src.get(sel).copied().unwrap_or(px[c]);
-                }
-            }
-        }
-        // Slice only layer 0, mip 0.
-        let byte_len = (self.width as usize) * (self.height as usize) * 4;
-        pixels.truncate(byte_len);
-        rgba.data = pixels;
-        RgbaImage::from_raw(self.width, self.height, rgba.data)
-            .context("decoded RGBA8 dimensions mismatch")
+        Ok(rgba.data)
     }
 
     /// Creates a new Switch BNTX texture from an RGBA8 image in the requested format with mipmaps.

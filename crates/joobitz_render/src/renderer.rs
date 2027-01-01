@@ -120,6 +120,8 @@ pub struct RenderOptions<'a> {
     pub selected_shape: Option<usize>,
     pub selected_bone: Option<usize>,
     pub active_skeletal_anim: Option<&'a SkeletalAnim>,
+    /// Shown at one frame each, under `active_material_anim`.
+    pub looks: &'a [(&'a MaterialAnim, f32)],
     pub active_material_anim: Option<&'a MaterialAnim>,
     pub active_bone_vis_anim: Option<&'a BoneVisAnim>,
     pub anim_frame: f32,
@@ -714,8 +716,10 @@ impl ViewportRenderer {
             if let Some(fvis) = opts.active_bone_vis_anim {
                 bone_vis_map = evaluate_bone_vis_anim(fvis, opts.anim_frame);
             }
-            if let Some(fmaa) = opts.active_material_anim {
-                mat_anim_eval = evaluate_material_anim(fmaa, opts.anim_frame);
+            for (anim, frame) in opts.looks.iter().copied().chain(opts.active_material_anim.map(|a| (a, opts.anim_frame))) {
+                let eval = evaluate_material_anim(anim, frame);
+                mat_anim_eval.texture_overrides.extend(eval.texture_overrides);
+                mat_anim_eval.material_visibility.extend(eval.material_visibility);
             }
         }
 

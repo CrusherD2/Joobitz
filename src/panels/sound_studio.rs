@@ -820,6 +820,29 @@ impl SoundStudioState {
         self.uses.is_some()
     }
 
+    /// Sounds that are all made of one and the same wave.
+    #[cfg(test)]
+    pub fn sounds_sharing_a_wave(&self) -> Option<Vec<usize>> {
+        let uses = self.uses.as_ref()?;
+        let shared = uses.sounds.values().filter(|s| s.len() > 1 && s.iter().all(|&i| uses.waves[i].len() == 1));
+        shared.min_by_key(|s| s[0]).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn sound_label(&self, sound: usize) -> String {
+        self.archive.as_ref().unwrap().sounds[sound].label.clone()
+    }
+
+    #[cfg(test)]
+    pub fn open_sound(&mut self, sound: usize, ctx: &egui::Context) {
+        self.select(Selection::Sound(sound), None, false, ctx);
+    }
+
+    #[cfg(test)]
+    pub fn shows_sound(&self, sound: usize) -> bool {
+        self.selection == Some(Selection::Sound(sound)) && self.clip.is_some()
+    }
+
     /// What a wave is called here: after the selected sound if it plays it.
     fn wave_name(&self, id: WaveId) -> String {
         let Some(archive) = &self.archive else { return String::new() };
@@ -1448,7 +1471,12 @@ impl SoundStudioState {
         }
 
         let target = self.replace_target();
-        let details = 242.0;
+        // The sounds that change with the wave are listed in the details, a few at a time.
+        let users = target.and_then(|id| self.uses.as_ref()?.sounds.get(&id)).map_or(&[][..], Vec::as_slice);
+        let room = (ui.available_height() - 242.0 - 60.0).max(theme::CONTROL);
+        let users_height = (users.len().min(5) as f32 * (theme::CONTROL + 1.0)).min(room);
+        let details = 242.0 + users_height;
+        let mut open = None;
         let list = egui::ScrollArea::vertical().id_salt("wave_rows").auto_shrink(false);
         list.max_height((ui.available_height() - details).max(60.0)).show_rows(
             ui,
@@ -1496,8 +1524,7 @@ impl SoundStudioState {
                 }
             }
             fact(ui, "Stored as", &stored_name(archive, row.id), tokens::muted());
-            if let Some(uses) = &self.uses {
-                let users = uses.sounds.get(&row.id).map_or(&[][..], Vec::as_slice);
+            if self.uses.is_some() {
                 let used = match users.len() {
                     0 => "Nothing".into(),
                     1 => "1 sound".into(),
@@ -1505,17 +1532,28 @@ impl SoundStudioState {
                 };
                 let color = if users.len() > 1 { tokens::warning() } else { tokens::muted() };
                 let response = fact(ui, "Used by", &used, color);
-                if !users.is_empty() {
-                    response.on_hover_ui(|ui| {
-                        ui.label("Replacing this wave changes:");
-                        for &i in users.iter().take(20) {
-                            ui.label(&archive.sounds[i].label);
-                        }
-                        if users.len() > 20 {
-                            ui.label(format!("and {} more", users.len() - 20));
-                        }
-                    });
+                if users.len() > 1 {
+                    response.on_hover_text("Replacing this wave changes all of them.");
                 }
+                let list = egui::ScrollArea::vertical().id_salt("wave_users").auto_shrink(false);
+                list.max_height(users_height).min_scrolled_height(users_height).show_rows(
+                    ui,
+                    theme::CONTROL,
+                    users.len(),
+                    |ui, range| {
+                        for &i in &users[range] {
+                            let row = theme::Row {
+                                name: &archive.sounds[i].label,
+                                selected: selection == Selection::Sound(i),
+                                indent: 10.0,
+                                ..Default::default()
+                            };
+                            if row.show(ui).clicked() {
+                                open = Some(i);
+                            }
+                        }
+                    },
+                );
             }
         }
 
@@ -1558,6 +1596,8 @@ impl SoundStudioState {
         }
         if replace && let Some(id) = target {
             self.replace_wave(id, player, &ctx);
+        } else if let Some(i) = open {
+            self.select(Selection::Sound(i), None, self.auto_play, &ctx);
         }
     }
 }

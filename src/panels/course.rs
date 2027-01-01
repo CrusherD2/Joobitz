@@ -1,18 +1,20 @@
 //! The timeline, drawn as a course: keyframes are coins, collected once playback has passed them,
 //! and the end is a pipe for an animation that loops or a goal pole for one that doesn't.
 
+use crate::game_art::Icons;
 use crate::theme::{self, tokens};
-use egui::epaint::{Mesh, RectShape};
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
+use egui::epaint::RectShape;
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 use joobitz_formats::bfres::AnimCurve;
 use std::collections::BTreeMap;
 
 pub const HEIGHT: f32 = 86.0;
 /// From the left of the course to frame 0, and from the last frame to the right.
 const START: f32 = 26.0;
-const END: f32 = 46.0;
+const END: f32 = 58.0;
 /// Coins closer than this would run into a wall.
 const COIN_SPACING: f32 = 30.0;
+const PIPE: Color32 = Color32::from_rgb(0x2C, 0xC4, 0x1C);
 
 /// The keyframes of an animation, worked out again when it changes.
 #[derive(Default)]
@@ -58,63 +60,6 @@ impl Coins {
     }
 }
 
-/// A pipe seen from the side, lit from the left. `rect` is as wide as its rim.
-fn pipe(painter: &Painter, rect: Rect) {
-    let rim = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 14.0));
-    let body = Rect::from_min_max(Pos2::new(rect.left() + 4.0, rim.bottom()), rect.right_bottom() - Vec2::X * 4.0);
-    let green = Color32::from_rgb(0x1E, 0xAF, 0x0F);
-    let stops = [
-        (0.0, green),
-        (0.3, Color32::from_rgb(0xA4, 0xEE, 0x86)),
-        (0.5, green),
-        (1.0, Color32::from_rgb(0x0F, 0x7A, 0x08)),
-    ];
-    for part in [body, rim] {
-        let mut mesh = Mesh::default();
-        for (i, (x, color)) in stops.into_iter().enumerate() {
-            let x = part.left() + x * part.width();
-            mesh.colored_vertex(Pos2::new(x, part.top()), color);
-            mesh.colored_vertex(Pos2::new(x, part.bottom()), color);
-            if i > 0 {
-                let v = 2 * i as u32;
-                mesh.add_triangle(v - 2, v - 1, v);
-                mesh.add_triangle(v - 1, v, v + 1);
-            }
-        }
-        painter.add(mesh);
-        painter.rect_stroke(part, 2.0, Stroke::new(3.0, tokens::line()), StrokeKind::Middle);
-    }
-}
-
-fn pole(painter: &Painter, x: f32, top: f32, ground: f32) {
-    let line = tokens::line();
-    painter.line_segment([Pos2::new(x, ground), Pos2::new(x, top + 6.0)], Stroke::new(8.0, line));
-    painter.line_segment([Pos2::new(x, ground - 1.0), Pos2::new(x, top + 6.0)], Stroke::new(3.0, Color32::from_gray(235)));
-    let flag = vec![Pos2::new(x + 4.0, top + 10.0), Pos2::new(x + 32.0, top + 18.0), Pos2::new(x + 4.0, top + 27.0)];
-    painter.add(Shape::convex_polygon(flag, Color32::from_rgb(0x1E, 0xAF, 0x0F), Stroke::new(3.0, line)));
-    painter.circle(Pos2::new(x, top + 4.0), 5.5, tokens::COIN, Stroke::new(3.0, line));
-}
-
-fn coin(painter: &Painter, center: Pos2, collected: bool) {
-    let size = Vec2::new(8.0, 10.5);
-    if collected {
-        let points: Vec<Pos2> = (0..=28)
-            .map(|i| center + Vec2::angled(i as f32 / 28.0 * std::f32::consts::TAU) * size)
-            .collect();
-        painter.extend(Shape::dashed_line(&points, Stroke::new(1.8, tokens::muted()), 4.0, 3.4));
-    } else {
-        painter.add(egui::epaint::EllipseShape {
-            center,
-            radius: size,
-            fill: tokens::COIN,
-            stroke: Stroke::new(3.0, tokens::line()),
-            angle: 0.0,
-        });
-        let mark = Stroke::new(2.5, Color32::from_rgb(0xC7, 0x7A, 0x00));
-        painter.line_segment([center - Vec2::Y * 4.5, center + Vec2::Y * 4.5], mark);
-    }
-}
-
 /// A strip of ground, grass on top.
 pub fn ground(painter: &Painter, rect: Rect) {
     let [top, body] = tokens::ground();
@@ -125,7 +70,7 @@ pub fn ground(painter: &Painter, rect: Rect) {
 }
 
 /// Fills the rest of the row with the course. Dragging along it moves `frame`.
-pub fn show(ui: &mut Ui, frame: &mut f32, last: f32, looping: bool, coins: Option<&Coins>) -> Response {
+pub fn show(ui: &mut Ui, frame: &mut f32, last: f32, looping: bool, coins: Option<&Coins>, icons: &Icons) -> Response {
     let (rect, mut response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEIGHT), Sense::click_and_drag());
     let (left, right) = (rect.left() + START, rect.right() - END);
     let x_at = |f: f32| left + f / last.max(1.0) * (right - left);
@@ -160,13 +105,12 @@ pub fn show(ui: &mut Ui, frame: &mut f32, last: f32, looping: bool, coins: Optio
         }
     }
 
-    if looping {
-        pipe(&painter, Rect::from_min_max(Pos2::new(right, floor - 38.0), Pos2::new(right + 36.0, floor + 1.0)));
-    } else {
-        pole(&painter, right + 7.0, rect.top() + 3.0, floor);
-    }
+    let (end, color) = if looping { (&icons.pipe, PIPE) } else { (&icons.flag, tokens::COIN) };
+    end.paint(&painter, Pos2::new(right + 34.0, floor), color, tokens::line());
     for f in coins.pick(last, right - left) {
-        coin(&painter, Pos2::new(x_at(f), floor - 17.0), f < *frame - 0.01);
+        let fade = if f < *frame - 0.01 { 0.25 } else { 1.0 };
+        let foot = Pos2::new(x_at(f), floor - 6.0);
+        icons.coin.paint(&painter, foot, tokens::COIN.gamma_multiply(fade), tokens::line().gamma_multiply(fade));
     }
 
     let x = x_at(*frame);

@@ -1,11 +1,11 @@
-//! How Joobitz looks: riveted blocks on a coloured frame, like the game's own menus. Everything is
-//! drawn here from shapes, none of it is taken from the game.
+//! How Joobitz looks: riveted blocks on a coloured frame, like the game's own menus. Everything here is
+//! drawn from shapes, except the icons on the frame, which come from `game_art`.
 
 use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     Align2, Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Painter,
-    Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, Ui, Vec2,
+    Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, TextWrapMode, TextureHandle, Ui, Vec2,
     Visuals, WidgetInfo, Role, style::WidgetVisuals,
 };
 use serde::{Deserialize, Serialize};
@@ -251,38 +251,14 @@ pub fn apply(ctx: &egui::Context, look: Look) {
 // Blocks
 // ---------------------------------------------------------------------------------------------
 
-/// The frame around everything, with its pattern of blocks, coins and notes.
-pub fn paint_frame(painter: &Painter, rect: Rect) {
+/// The frame around everything, with its pattern of `icons`.
+pub fn paint_frame(painter: &Painter, rect: Rect, icons: &TextureHandle) {
     painter.rect_filled(rect, 0.0, tokens::frame());
-    let stroke = Stroke::new(3.5, Color32::from_black_alpha(if look().dark { 42 } else { 24 }));
-    let (columns, rows) = ((rect.width() / 74.0) as i32 + 1, (rect.height() / 58.0) as i32 + 1);
-    let mut shapes = Vec::new();
-    for row in 0..=rows {
-        for column in 0..=columns {
-            let shift = if row % 2 == 0 { 50.0 } else { 14.0 };
-            let c = rect.min + Vec2::new(shift + 74.0 * column as f32, 22.0 + 58.0 * row as f32);
-            match (row * columns + column) % 3 {
-                0 => {
-                    let block = Rect::from_center_size(c, Vec2::splat(26.0));
-                    shapes.push(Shape::rect_stroke(block, 6.0, stroke, StrokeKind::Middle));
-                    for corner in [(-6.5, -6.5), (6.5, -6.5), (-6.5, 6.5), (6.5, 6.5)] {
-                        shapes.push(Shape::circle_filled(c + Vec2::from(corner), 2.0, stroke.color));
-                    }
-                }
-                1 => {
-                    shapes.push(Shape::ellipse_stroke(c, Vec2::new(11.0, 15.0), stroke));
-                    shapes.push(Shape::line_segment([c - Vec2::Y * 6.0, c + Vec2::Y * 6.0], stroke));
-                }
-                _ => {
-                    let at = |x: f32, y: f32| c + Vec2::new(x, y);
-                    shapes.push(Shape::line(vec![at(-3.0, 11.0), at(-3.0, -12.0), at(11.0, -15.0), at(11.0, 7.0)], stroke));
-                    shapes.push(Shape::ellipse_stroke(at(-8.5, 11.0), Vec2::new(5.5, 4.5), stroke));
-                    shapes.push(Shape::ellipse_stroke(at(5.5, 8.0), Vec2::new(5.5, 4.5), stroke));
-                }
-            }
-        }
-    }
-    painter.extend(shapes);
+    // Small enough for the first row of icons to fit in the header.
+    let sheet = Vec2::new(640.0, 360.0);
+    let uv = Rect::from_min_size(Pos2::ZERO, rect.size() / sheet);
+    let tint = Color32::from_black_alpha(if look().dark { 50 } else { 30 });
+    painter.image(icons.id(), rect, uv, tint);
 }
 
 /// The block a panel is.
@@ -405,6 +381,21 @@ pub fn icon_button(ui: &mut Ui, name: &str) -> (Response, Color32) {
     let response = solid(ui, Button::new("").min_size(Vec2::new(36.0, 33.0)), tokens::tile());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     (response.on_hover_text(name), tokens::text())
+}
+
+/// A square button with a picture, blue while `on`.
+pub fn picture_button(ui: &mut Ui, on: bool, enabled: bool, picture: &TextureHandle, name: &str) -> Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        let fill = if on { tokens::accent() } else { tokens::tile() };
+        let response = solid(ui, Button::new("").min_size(Vec2::splat(46.0)), fill);
+        let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let rect = Rect::from_center_size(response.rect.center(), Vec2::splat(36.0));
+        let fade = if enabled { 1.0 } else { 0.35 };
+        ui.painter().image(picture.id(), rect, whole, Color32::WHITE.gamma_multiply(fade));
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, name));
+        response
+    })
+    .inner
 }
 
 /// Gives widgets of this `ui` the outline of a block, to stand on the viewport.

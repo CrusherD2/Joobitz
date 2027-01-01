@@ -5,6 +5,8 @@
 
 mod app;
 mod audio_player;
+mod forms;
+mod game_art;
 mod icons;
 mod panels;
 mod theme;

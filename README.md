@@ -31,12 +31,14 @@ Studio is a native Windows app with a live 3D viewport and a tab each for models
 - Edit `Wii_UBER` shader options, render infos, shader params, and samplers
 - Sampler slots keep the `_a0` / `_a1` / `_a2` names and show a texture thumbnail beside each one
 - Preview skeletal, visibility, and texture-pattern animations on a timeline drawn as a course: keyframes are coins, and the end is a pipe when the animation loops or a goal pole when it doesn't
-- Hear every sound in `Sound.bfsar` as the game plays it, see the waves it is made of, and export or replace each one
+- Hear every sound in `Sound.bfsar` as the game plays it, see the waves it is made of and which other sounds use them, and export or replace each one
 - Bulk-export sounds (as heard, or their original waves) and bulk-replace waves from a folder. Waves are named after the sound that plays them, with `_wave1`, `_wave2` and so on when it has several
+- See a character in its other colors with the buttons below the model: blue or yellow toad, and fire or ice flower. Characters in the slot of Mario, Luigi or Toadette get a button for that one
 - Bone weights view for the selected bone, and a field of view slider
 - Offers the animation file that goes with a model when both are in one folder
 - Viewport with an endless floor grid, a clickable axis gizmo, and a skeleton drawn in front of the model
 - Dark and light mode, with the frame in one of four colors, under **File → Settings**
+- Can use the game's own icons on the frame and the timeline instead of Joobitz's, if you have its files: open one from the game's `romfs` folder, or pick `Pack/Layout.pack` under **Settings → Icons**
 - **File → Open Recent** remembers the last opened files, and **Close All** closes everything
 - Looks for a new version at the start and asks whether to update. **Settings → Updates** does it any time
 - Reloading, closing, and exiting ask first when there are unsaved changes
@@ -126,7 +128,7 @@ Visibility tracks can be added from the **Vis & Mat** tab and keyed with `0` (hi
 - **Use IK** / **Use FK** switch between the controls and the animation's own keys. The slider of each limb can be keyframed.
 - **Match IK to Animation** starts over from the animation's own keys. Its **Keep Limb Length** option stops legs and arms from stretching while the feet and hands stay in place.
 - **Reset Knees & Elbows** points them the way the animation has them again, and leaves moved feet and hands where they are.
-- **Bake & Remove IK** writes the result into the game's bones in every action that uses the controls, and removes them.
+- **Bake & Remove IK** writes the result into the game's bones in every action that uses the controls, and removes them. Legs and arms only get rotation, never location.
 
 ### Updates
 
