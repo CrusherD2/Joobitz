@@ -76,6 +76,7 @@ fn main() {
         selected_shape: None,
         selected_bone: bone,
         active_skeletal_anim: anim.as_ref().map(|a| &a.0),
+        looks: &[],
         active_material_anim: None,
         active_bone_vis_anim: None,
         anim_frame: anim.as_ref().map_or(0.0, |a| a.1),

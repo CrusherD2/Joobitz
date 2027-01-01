@@ -14,3 +14,4 @@ image.workspace = true
 image_dds.workspace = true
 tegra_swizzle.workspace = true
 rayon.workspace = true
+texture2ddecoder = "0.1.2"

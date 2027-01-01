@@ -28,7 +28,9 @@ fn game_file(path: &str) -> Option<PathBuf> {
 }
 
 const MODEL: &str = "Slotted Models (MOD)/WarioMdl.Nin_NX_NVN.szs";
+const MARIO: &str = "Slotted Models (MOD)/MarioSlotMdl.Nin_NX_NVN.szs";
 const ANIMATIONS: &str = "Slotted Models (MOD)/WarioAnm.Nin_NX_NVN.szs";
+const MENUS: &str = "UDX Tools/Reluxe-v0.0.4-windows/Rom/romfs/Pack/Layout.pack";
 const SOUND: &str = "UDX Tools/Reluxe-v0.0.4-windows/Rom/romfs/Sound/Sound.bfsar";
 
 impl Ui {
@@ -65,6 +67,16 @@ impl Ui {
         self.harness.step();
         self.harness.drop_at(Pos2::new(x, y));
         self.steps();
+    }
+
+    fn official_icons(&mut self, menus: PathBuf) {
+        self.harness.state_mut().load_game_art(menus);
+        let start = Instant::now();
+        while !self.harness.state().has_game_art() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no game art");
+            std::thread::sleep(Duration::from_millis(20));
+            self.steps();
+        }
     }
 
     fn press(&mut self, modifiers: Modifiers, key: Key) {
@@ -218,6 +230,15 @@ fn sounds_play_from_the_list() {
     ui.harness.run_steps(60);
     std::thread::sleep(Duration::from_millis(500));
     ui.shot("wave_archives");
+
+    let users = ui.harness.state().sound_studio.sounds_sharing_a_wave().expect("a shared wave");
+    let ctx = ui.harness.ctx.clone();
+    ui.harness.state_mut().sound_studio.open_sound(users[0], &ctx);
+    ui.wait_for("the sound to open", |app| app.sound_studio.shows_sound(users[0]));
+    ui.shot("used_by");
+    let other = ui.harness.state().sound_studio.sound_label(users[1]);
+    ui.click(&other);
+    ui.wait_for("the other sound to open", |app| app.sound_studio.shows_sound(users[1]));
 }
 
 /// Goes through the tabs with the E key, and through the settings.
@@ -307,15 +328,65 @@ fn an_update_is_offered_and_waits_for_unsaved_changes() {
 }
 
 #[test]
+fn colors_of_characters() {
+    use crate::forms::{Flower, Form};
+    let (Some(toads), Some(mario)) = (game_file(MODEL), game_file(MARIO)) else { return };
+    let mut ui = Ui::new("forms");
+    ui.harness.state_mut().open_any_file(&toads);
+    ui.shot("blue");
+    ui.click("Ice Flower");
+    ui.shot("blue_ice");
+    ui.click("Yellow Toad");
+    assert_eq!(ui.harness.state().form, Form { yellow: true, flower: Some(Flower::Ice) }, "both at once");
+    ui.click("Fire Flower");
+    assert_eq!(ui.harness.state().form.flower, Some(Flower::Fire), "only one flower");
+    ui.shot("yellow_fire");
+    ui.click("Fire Flower");
+    assert_eq!(ui.harness.state().form.flower, None, "off again");
+    ui.harness.state_mut().open_any_file(&mario);
+    ui.steps();
+    assert_eq!(ui.harness.state().form, Form::default());
+    assert!(!ui.has("Yellow Toad"));
+    ui.click("Fire Flower");
+    ui.shot("mario_fire");
+    ui.click("Mario");
+    assert_eq!(ui.harness.state().form, Form::default());
+    assert!(ui.has("All changes saved"), "only a preview");
+    if let Some(menus) = game_file(MENUS) {
+        ui.official_icons(menus);
+        ui.shot("mario_official");
+        ui.harness.state_mut().open_any_file(&toads);
+        ui.steps();
+        ui.click("Yellow Toad");
+        ui.click("Ice Flower");
+        ui.shot("yellow_ice_official");
+        ui.harness.set_size(Vec2::new(960.0, 600.0));
+        ui.shot("narrow_official");
+    }
+}
+
+#[test]
 fn tabs_and_settings() {
     let (Some(model), Some(animations)) = (game_file(MODEL), game_file(ANIMATIONS)) else { return };
     let mut ui = Ui::new("look");
     ui.harness.state_mut().open_any_file(&model);
     ui.harness.state_mut().open_any_file(&animations);
+    ui.shot("own_icons");
+    if let Some(menus) = game_file(MENUS) {
+        let sound = game_file(SOUND).unwrap();
+        assert_eq!(crate::game_art::find_menus(&sound).unwrap().canonicalize().unwrap(), menus.canonicalize().unwrap());
+        let start = Instant::now();
+        ui.official_icons(menus);
+        eprintln!("game art read in {:?}", start.elapsed());
+    }
     ui.steps();
     ui.harness.get_by_label("spin").click();
     ui.harness.run_steps(20);
     ui.shot("models");
+    ui.click("Loop");
+    ui.harness.state_mut().anim_frame = 22.0;
+    ui.shot("goal");
+    ui.click("Loop");
     ui.press(Modifiers::NONE, Key::E);
     assert!(ui.harness.state().tab == crate::app::WorkspaceTab::Materials);
     ui.press(Modifiers::NONE, Key::E);

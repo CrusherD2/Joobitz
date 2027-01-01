@@ -548,8 +548,47 @@ def match(context, arm, which, keep_length=False, keep_ends=False):
     return stretched
 
 
+def _rigid(arm, limb, world):
+    """Where the limb's bones go when they can only turn. Hands and feet stay where they are in
+    `world` as far as the limb reaches, and knees and elbows give way."""
+    a, b, c = (arm.data.bones[n] for n in limb.bones)
+    m = [world[n] for n in limb.bones]
+    to_child = [x.matrix_local.inverted() @ y.head_local for x, y in ((a, b), (b, c))]
+    root = m[0].to_translation()
+    if a.parent:
+        root = world[a.parent.name] @ (a.parent.matrix_local.inverted() @ a.head_local)
+    joint, tip = m[1].to_translation(), m[2].to_translation()
+    off = max((root - m[0].to_translation()).length, (m[0] @ to_child[0] - joint).length, (m[1] @ to_child[1] - tip).length)
+    lengths = [(x.to_3x3() @ v).length for x, v in zip(m, to_child)]
+    reach = sum(lengths)
+    if off < reach * 1e-3:
+        return m
+    offset, axis = _bend(m[0].to_translation(), joint, tip)
+    up = Vector((0.0, 0.0, 1.0))
+    usual = m[0].to_3x3().normalized() @ (a.matrix_local.to_3x3().inverted() @ _forward(arm, limb))
+    side = _side(offset, _across(usual, axis if axis.length else up), reach)
+    line = tip - root
+    side = _across(side, line.normalized() if line.length > 1e-8 else up)
+    joint = _joint(root, tip, lengths, side)[0]
+    placed, at = [], root
+    for x, v, target in zip(m, to_child, (joint, tip)):
+        x = x.copy()
+        turn = (x.to_3x3() @ v).rotation_difference(target - at)
+        x = turn.to_matrix().to_4x4() @ x
+        x.translation = at
+        placed.append(x)
+        at = x @ v
+    foot = m[2].copy()
+    foot.translation = at
+    return [*placed, foot]
+
+
 def bake(context, arm, which):
-    """Writes what the IK shows into the game's own bones, on every frame of the active action."""
+    """Writes what the IK shows into the game's own bones, on every frame of the active action.
+
+    Only as rotation: these bones end up without any location, and keep the scale they had. Hands
+    and feet still go where they are shown, unless that is out of reach.
+    """
     action = _action(arm)
     still = action is None
     frames = _action_frames(context, action)
@@ -560,17 +599,16 @@ def bake(context, arm, which):
         shown = _sample(context, arm, frames, names | {p.name for p in parents.values() if p}, still)
         tracks = {}
         for limb in which:
+            for world in shown:
+                world.update(zip(limb.bones, _rigid(arm, limb, world)))
             for name in limb.bones:
                 bone, parent = arm.pose.bones[name], parents[name]
                 mode = bone.rotation_mode
                 prop = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(mode, "rotation_euler")
-                size = arm.data.bones[name].length + 1.0
-                places, turns, scales = [], [], []
+                turns = []
                 for world in shown:
                     basis = _basis(bone, world[name], world[parent.name] if parent else None)
-                    place, turn, scale = basis.decompose()
-                    places.append(place)
-                    scales.append(scale)
+                    turn = basis.decompose()[1]
                     if prop == "rotation_quaternion":
                         turns.append(_near(turn, turns))
                     elif prop == "rotation_axis_angle":
@@ -578,13 +616,16 @@ def bake(context, arm, which):
                         turns.append((angle, *axis))
                     else:
                         turns.append(turn.to_euler(mode, turns[-1]) if turns else turn.to_euler(mode))
-                # Joints that stay in place get no stray location from rounding
-                if max(p.length for p in places) < size * 1e-3:
-                    places = [Vector()] * len(places)
-                tracks[name, "location"] = places
                 tracks[name, prop] = turns
-                tracks[name, "scale"] = scales
         _store(arm, action, frames, tracks)
+        curves = _curves(action, arm)
+        for name in names:
+            path = f'pose.bones["{name}"].location'
+            for i in range(3):
+                old = curves.find(path, index=i) if curves else None
+                if old:
+                    curves.remove(old)
+            arm.pose.bones[name].location = (0.0, 0.0, 0.0)
     finally:
         if still:
             context.view_layer.update()
@@ -798,7 +839,7 @@ class JOOBITZ_OT_ik_bake(_IkOperator, bpy.types.Operator):
     bl_idname = "joobitz.ik_bake"
     bl_label = "Bake & Remove IK"
     bl_description = ("Write what the IK shows into the animation's own keys, in every action that uses it, "
-                      "and remove the controls. Saving to the game doesn't need this")
+                      "and remove the controls. Legs and arms get rotation only, no location. Saving to the game doesn't need this")
     bl_options = {"REGISTER", "UNDO"}
 
     def run(self, context, arm):
