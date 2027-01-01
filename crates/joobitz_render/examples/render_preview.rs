@@ -74,6 +74,7 @@ fn main() {
         attach_head: true,
         selected_model: index,
         selected_shape: None,
+        selected_in: index,
         selected_bone: bone,
         active_skeletal_anim: anim.as_ref().map(|a| &a.0),
         looks: &[],

@@ -35,11 +35,12 @@ Studio is a native Windows app with a live 3D viewport and a tab each for models
 - Bulk-export sounds (as heard, or their original waves) and bulk-replace waves from a folder. Drag over the checkboxes to check several at once. Waves are named after the sound that plays them, with `_wave1`, `_wave2` and so on when it has several
 - See a character in its other colors with the buttons below the model: blue or yellow toad, and fire or ice flower. Characters in the slot of Mario, Luigi or Toadette get a button for that one
 - Hide and show the shapes of a model with the eye beside each one. Drag over the eyes to change several
+- With the head shown on its body, the shapes, bones and materials of both are listed together
 - Bone weights view for the selected bone, and a field of view slider
 - Offers the animation file that goes with a model when both are in one folder
 - Viewport with an endless floor grid, a clickable axis gizmo, and a skeleton drawn in front of the model
 - Dark and light mode, with the frame in one of four colors, under **File → Settings**
-- Can use the game's own icons on the frame and the timeline instead of Joobitz's, if you have its files: choose `Pack/Layout.pack` from its `romfs` folder under **Settings → Icons**
+- Can use the game's own icons on the frame and the timeline instead of Joobitz's, if you have its files: choose `Pack/Layout.pack` from its `romfs` folder under **Settings → Icons**. With the game's `Unit` folder beside `Pack`, sounds are drawn as ground from the first course
 - **File → Open Recent** remembers the last opened files, and **Close All** closes everything
 - Looks for a new version at the start and asks whether to update. **Settings → Updates** does it any time
 - Reloading, closing, and exiting ask first when there are unsaved changes
