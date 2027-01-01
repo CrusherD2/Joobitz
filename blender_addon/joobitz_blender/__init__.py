@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Joobitz — NSMBU Deluxe Tools",
     "author": "Joobitz",
-    "version": (0, 3, 2),
+    "version": (0, 3, 3),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Joobitz",
     "description": "Standalone New Super Mario Bros. U Deluxe (.szs / .bfres) model, shader, skeletal, and visibility animation tools",
