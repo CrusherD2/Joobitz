@@ -11,14 +11,13 @@ use joobitz_formats::sarc::SarcArchive;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
-/// Where the game keeps its menus, in its romfs folder.
 /// The game's pictures in the order of `Forms`: the menu each is in, and its name.
 const GAME_FORMS: [(&str, &str); 7] = [
-    ("PaCharacterIcon_01", "CharaIconBKino_00"),
-    ("PaCharacterIcon_01", "CharaIconYKino_00"),
-    ("PaCharacterIcon_01", "CharaIconMario_00"),
-    ("PaCharacterIcon_01", "CharaIconLuigi_00"),
-    ("PaCharacterIcon_01", "CharaIconKinopiko_00"),
+    ("PaZanki_00", "CharaIconSBKino_00"),
+    ("PaZanki_00", "CharaIconSYKino_00"),
+    ("PaZanki_00", "CharaIconSMario_00"),
+    ("PaZanki_00", "CharaIconSLuigi_00"),
+    ("PaZanki_00", "CharaIconSKinopiko_00"),
     ("ItemStockConfirm", "FireFlower_00"),
     ("ItemStockConfirm", "IceFlower_00"),
 ];
