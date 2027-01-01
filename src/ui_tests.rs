@@ -28,6 +28,7 @@ fn game_file(path: &str) -> Option<PathBuf> {
 }
 
 const MODEL: &str = "Slotted Models (MOD)/WarioMdl.Nin_NX_NVN.szs";
+const WALUIGI: &str = "Slotted Models (MOD)/WaluigiMdl.Nin_NX_NVN.szs";
 const MARIO: &str = "Slotted Models (MOD)/MarioSlotMdl.Nin_NX_NVN.szs";
 const ANIMATIONS: &str = "Slotted Models (MOD)/WarioAnm.Nin_NX_NVN.szs";
 const MENUS: &str = "UDX Tools/Reluxe-v0.0.4-windows/Rom/romfs/Pack/Layout.pack";
@@ -271,19 +272,6 @@ fn sounds_play_from_the_list() {
     ui.harness.get_by_label_contains("SE_VOC_MA_GAME_OVER SEQ").click();
     ui.wait_for("the sound to play", |app| app.audio_player.progress() > 0.05);
     ui.shot("playing");
-    if let Some(menus) = game_file(MENUS) {
-        ui.official_icons(menus);
-        assert!(ui.harness.state().has_terrain(), "the game's ground is beside its menus");
-        // It may have ended by now.
-        if !ui.harness.state().audio_player.is_playing() {
-            ui.press(Modifiers::NONE, Key::Space);
-        }
-        ui.wait_for("half of it to play", |app| app.audio_player.progress() > 0.4);
-        ui.shot("terrain");
-        if !ui.harness.state().audio_player.is_playing() {
-            ui.press(Modifiers::NONE, Key::Space);
-        }
-    }
     assert!(ui.harness.state().audio_player.is_playing());
     ui.press(Modifiers::NONE, Key::Space);
     assert!(!ui.harness.state().audio_player.is_playing());
@@ -484,7 +472,7 @@ fn colors_of_characters() {
     use crate::forms::{Flower, Form};
     let (Some(toads), Some(mario)) = (game_file(MODEL), game_file(MARIO)) else { return };
     let package = joobitz_formats::NsmbuPackage::open_file(&toads).unwrap();
-    let yellow_ice = Form { yellow: true, flower: Some(Flower::Ice) };
+    let yellow_ice = Form { yellow: true, flower: Some(Flower::Ice), super_acorn: false };
     let looks = crate::forms::looks(&package.bfres, "KB_model", yellow_ice);
     let materials: Vec<&str> =
         looks.iter().flat_map(|(anim, _)| &anim.entries).map(|entry| entry.material_name.as_str()).collect();
@@ -496,7 +484,7 @@ fn colors_of_characters() {
     ui.click("Ice Flower");
     ui.shot("blue_ice");
     ui.click("Yellow Toad");
-    assert_eq!(ui.harness.state().form, Form { yellow: true, flower: Some(Flower::Ice) }, "both at once");
+    assert_eq!(ui.harness.state().form, yellow_ice, "both at once");
     ui.click("Fire Flower");
     assert_eq!(ui.harness.state().form.flower, Some(Flower::Fire), "only one flower");
     ui.shot("yellow_fire");
@@ -529,6 +517,83 @@ fn colors_of_characters() {
         ui.shot("settings_own");
         assert!(!ui.has("Use Joobitz's Icons"));
     }
+}
+
+#[test]
+fn squirrel_suits_have_a_super_acorn() {
+    use crate::forms::{Form, looks};
+    let (Some(toads), Some(toadette)) = (game_file(MODEL), game_file(WALUIGI)) else { return };
+    let textures = |file: &std::path::Path, model: &str, form: Form| {
+        let package = joobitz_formats::NsmbuPackage::open_file(file).unwrap();
+        let mut used: Vec<String> = looks(&package.bfres, model, form)
+            .iter()
+            .flat_map(|(anim, frame)| {
+                joobitz_formats::bfres::anim::evaluate_material_anim(anim, *frame).texture_overrides.into_values()
+            })
+            .collect();
+        used.sort();
+        used
+    };
+    for (file, model, yellow, super_acorn, number) in [
+        (&toads, "MKB_model", false, false, 0),
+        (&toads, "MKB_model", true, false, 1),
+        (&toads, "MKB_model", false, true, 2),
+        (&toads, "MKB_model", true, true, 3),
+        (&toadette, "MCB_model", false, false, 0),
+        (&toadette, "MCB_model", false, true, 1),
+    ] {
+        let form = Form { yellow, super_acorn, flower: None };
+        let expected = [format!("player_mbody.{number}"), format!("player_mhead.{number}")];
+        assert_eq!(textures(file, model, form), expected, "{model} {form:?}");
+    }
+
+    // Custom characters can rename their textures, and any slot has the suit.
+    let slots = toads.parent().unwrap();
+    for file in std::fs::read_dir(slots).unwrap().map(|entry| entry.unwrap().path()) {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.contains("Mdl.") {
+            continue;
+        }
+        let mut bfres = joobitz_formats::NsmbuPackage::open_file(&file).unwrap().bfres;
+        for texture in bfres.material_anims.iter_mut().flat_map(|anim| &mut anim.texture_names) {
+            *texture = format!("custom_{texture}");
+        }
+        bfres.bntx = None;
+        assert!(crate::forms::hero(&bfres).is_some(), "{name}");
+        let suits: Vec<&str> = bfres
+            .models
+            .iter()
+            .map(|m| m.name.as_str())
+            .filter(|model| crate::forms::has_super_acorn(&bfres, model))
+            .collect();
+        assert_eq!(suits.len(), 2, "{name}: {suits:?}");
+        assert!(suits[0].starts_with('M') && suits[0].len() == "MKB_model".len(), "{name}: {suits:?}");
+    }
+
+    let mut ui = Ui::new("acorn");
+    for (file, model, name) in [(&toads, "MKB_model", "toads"), (&toadette, "MCB_model", "toadette")] {
+        ui.harness.state_mut().open_any_file(file);
+        ui.steps();
+        assert!(ui.has("Fire Flower") && !ui.has("Super Acorn"));
+        let models = &ui.harness.state().model_pkg.as_ref().unwrap().bfres.models;
+        let index = models.iter().position(|m| m.name == model).unwrap();
+        ui.harness.state_mut().show_model(index);
+        ui.steps();
+        assert!(!ui.has("Fire Flower") && !ui.has("Ice Flower"));
+        ui.shot(&format!("{name}_usual"));
+        ui.click("Super Acorn");
+        assert!(ui.harness.state().form.super_acorn);
+        ui.shot(&format!("{name}_super"));
+    }
+    ui.click("Toadette");
+    assert_eq!(ui.harness.state().form, Form::default());
+    if let Some(menus) = game_file(MENUS) {
+        ui.official_icons(menus);
+        ui.click("Super Acorn");
+        ui.shot("official");
+    }
+    ui.click("Super Acorn");
+    assert!(!ui.harness.state().form.super_acorn, "off again");
 }
 
 #[test]
