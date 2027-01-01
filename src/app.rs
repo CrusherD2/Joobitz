@@ -585,11 +585,6 @@ impl JoobitzApp {
         self.icon_set.from_game
     }
 
-    #[cfg(test)]
-    pub fn has_terrain(&self) -> bool {
-        self.icon_set.terrain.is_some()
-    }
-
     fn receive_game_art(&mut self) {
         let Some((menus, art)) = self.loading_art.as_ref().and_then(|loading| loading.try_recv().ok()) else {
             return;
@@ -1127,10 +1122,6 @@ impl JoobitzApp {
                 ui.set_max_width(440.0);
                 ui.add(egui::Label::new(text).wrap());
             });
-        }
-        if self.icon_set.from_game && self.icon_set.terrain.is_none() {
-            let why = "Sounds are drawn as plain blocks. To see them as ground, choose the\nLayout.pack in your romfs folder, with the game's Unit folder there too.";
-            ui.label(RichText::new(why).color(tokens::muted()));
         }
         ui.add_enabled_ui(self.loading_art.is_none(), |ui| {
             ui.horizontal(|ui| {
@@ -2015,13 +2006,15 @@ impl JoobitzApp {
         let Some(hero) = forms::hero(bfres) else { return };
         let Some(model) = bfres.models.get(self.selected_model_idx) else { return };
         let has_flowers = forms::has_flowers(&model.name);
+        let has_super_acorn = forms::has_super_acorn(bfres, &model.name);
         let pictures = &self.icon_set.forms;
         let form = &mut self.form;
         const SPACE: f32 = 7.0;
         const GROUPS: f32 = 18.0;
         const BUTTON: f32 = 46.0;
         let heroes = if hero == Hero::Toads { 2.0 } else { 1.0 };
-        let width = (heroes + 2.0) * BUTTON + heroes * SPACE + GROUPS;
+        let items = if has_super_acorn { 1.0 } else { 2.0 };
+        let width = (heroes + items) * BUTTON + (heroes + items - 2.0) * SPACE + GROUPS;
         let row = Rect::from_center_size(
             Pos2::new(viewport.center().x, viewport.bottom() - 18.0 - 0.5 * BUTTON),
             Vec2::new(width, BUTTON),
@@ -2043,12 +2036,21 @@ impl JoobitzApp {
                     Hero::Luigi => (&pictures.luigi, "Luigi"),
                     _ => (&pictures.toadette, "Toadette"),
                 };
-                let base = form.flower.is_none() || !has_flowers;
+                let base = if has_super_acorn { !form.super_acorn } else { form.flower.is_none() || !has_flowers };
                 if theme::picture_button(ui, base, true, picture, name).on_hover_text("Show the usual colors").clicked() {
                     form.flower = None;
+                    form.super_acorn = false;
                 }
             }
             ui.add_space(GROUPS - SPACE);
+            if has_super_acorn {
+                let response = theme::picture_button(ui, form.super_acorn, true, &pictures.super_acorn, "Super Acorn")
+                    .on_hover_text("Show the Super Acorn colors. Click again for the usual ones");
+                if response.clicked() {
+                    form.super_acorn = !form.super_acorn;
+                }
+                return;
+            }
             for (flower, picture, name) in
                 [(Flower::Fire, &pictures.fire, "Fire Flower"), (Flower::Ice, &pictures.ice, "Ice Flower")]
             {
@@ -2473,7 +2475,7 @@ impl eframe::App for JoobitzApp {
         });
 
         if self.tab == WorkspaceTab::Sound {
-            self.sound_studio.show(ui, &mut self.audio_player, self.icon_set.terrain.as_ref());
+            self.sound_studio.show(ui, &mut self.audio_player);
         } else {
             let tile = theme::tile();
             let margin = |left, right, top, bottom| Margin { left, right, top, bottom };
