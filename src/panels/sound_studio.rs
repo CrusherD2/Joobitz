@@ -6,6 +6,7 @@
 //! with a clone of the archive, so the window never freezes.
 
 use crate::audio_player::{AudioPlayer, Clip};
+use crate::game_art::Terrain;
 use crate::theme::{self, tokens};
 use anyhow::{Context, Result, bail};
 use egui::{Key, Modifiers, Pos2, RichText, Sense, Stroke, Vec2};
@@ -977,7 +978,7 @@ impl SoundStudioState {
 
     // ----- UI -----
 
-    pub fn show(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
+    pub fn show(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer, terrain: Option<&Terrain>) {
         let ctx = ui.ctx().clone();
         let tile = theme::tile();
         let gap = theme::GAP;
@@ -1068,7 +1069,7 @@ impl SoundStudioState {
             ui,
             |ui| {
                 self.show_job(ui);
-                self.show_player(ui, player);
+                self.show_player(ui, player, terrain);
             },
         );
     }
@@ -1360,7 +1361,7 @@ impl SoundStudioState {
     }
 
     /// The middle: what is playing, as blocks to click on, and how to play it.
-    fn show_player(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer) {
+    fn show_player(&mut self, ui: &mut egui::Ui, player: &mut AudioPlayer, terrain: Option<&Terrain>) {
         let area = ui.available_rect_before_wrap();
         let center = egui::Align2::CENTER_CENTER;
         let Some(selection) = self.selection else {
@@ -1413,7 +1414,7 @@ impl SoundStudioState {
             Pos2::new(area.left() + 14.0, top + 82.0),
             Vec2::new(area.width() - 28.0, height),
         );
-        self.show_blocks(ui, blocks, player);
+        self.show_blocks(ui, blocks, player, terrain);
 
         let controls = egui::Rect::from_min_max(Pos2::new(area.left(), blocks.bottom() + 16.0), area.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
@@ -1442,26 +1443,40 @@ impl SoundStudioState {
     }
 
     /// The waveform as stacks of blocks on the ground. Those already heard are coins' yellow.
-    fn show_blocks(&mut self, ui: &mut egui::Ui, rect: egui::Rect, player: &mut AudioPlayer) {
+    /// With the game's tiles it is a landscape, darker where it wasn't heard yet.
+    fn show_blocks(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        player: &mut AudioPlayer,
+        terrain: Option<&Terrain>,
+    ) {
         const GROUND: f32 = 26.0;
-        const STEP: Vec2 = Vec2::new(15.0, 19.0);
+        const TILE: f32 = 20.0;
+        let step = if terrain.is_some() { Vec2::splat(TILE) } else { Vec2::new(15.0, 19.0) };
         let response = ui.interact(rect, ui.scope_id().with("blocks"), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let ground = egui::Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - GROUND), rect.max);
-        let columns = ((rect.width() / STEP.x) as usize).max(1);
-        let rows = ((rect.height() - GROUND) / STEP.y).floor().max(1.0);
-        let left = rect.center().x - columns as f32 * STEP.x * 0.5;
+        let columns = ((rect.width() / step.x) as usize).max(1);
+        let rows = ((rect.height() - GROUND) / step.y).floor().max(1.0);
+        let left = rect.center().x - columns as f32 * step.x * 0.5;
         let playing = player.is_playing();
         if let Some(loaded) = &self.clip {
             let heard = if playing { player.progress() } else { 0.0 };
             let line = Stroke::new(2.0, tokens::line());
             let peaks = &loaded.peaks;
+            let mut heights = Vec::with_capacity(columns);
+            let is_heard = |column: usize| playing && column as f32 / columns as f32 <= heard;
             for column in 0..columns {
                 let range = column * peaks.len() / columns..((column + 1) * peaks.len()).div_ceil(columns);
                 let peak = peaks[range].iter().fold(0f32, |most, &(lo, hi)| most.max(-lo).max(hi));
                 // Quiet parts are still a row, so the length of the sound shows.
                 let count = (peak.min(1.0).powf(0.75) * rows).round().max(1.0) as usize;
-                let fill = if playing && column as f32 / columns as f32 <= heard {
+                heights.push(count);
+                if terrain.is_some() {
+                    continue;
+                }
+                let fill = if is_heard(column) {
                     tokens::COIN
                 } else if theme::look().dark {
                     egui::Color32::from_rgb(0xC9, 0xD5, 0xDB)
@@ -1469,20 +1484,30 @@ impl SoundStudioState {
                     egui::Color32::WHITE
                 };
                 for row in 0..count {
-                    let corner = Pos2::new(left + column as f32 * STEP.x, ground.top() + 1.0 - (row + 1) as f32 * STEP.y);
-                    let block = egui::Rect::from_min_size(corner, STEP).shrink(0.5);
+                    let corner = Pos2::new(left + column as f32 * step.x, ground.top() + 1.0 - (row + 1) as f32 * step.y);
+                    let block = egui::Rect::from_min_size(corner, step).shrink(0.5);
                     painter.rect(block, 3.5, fill, line, egui::StrokeKind::Inside);
                 }
             }
-            super::course::ground(&painter, ground);
+            if let Some(terrain) = terrain {
+                let corner = Pos2::new(left, ground.top() + TILE);
+                let dark = egui::Color32::from_gray(105);
+                let tint = |column| if playing && !is_heard(column) { dark } else { egui::Color32::WHITE };
+                terrain.paint(&painter, corner, TILE, &heights, tint);
+            } else {
+                super::course::ground(&painter, ground);
+            }
             if let Some((start, end)) = loaded.clip.looping {
                 // The part that repeats, marked in the ground below it.
                 let at = |frame: usize| {
-                    left + frame as f32 / loaded.clip.frames().max(1) as f32 * columns as f32 * STEP.x
+                    left + frame as f32 / loaded.clip.frames().max(1) as f32 * columns as f32 * step.x
                 };
                 let y = ground.bottom() - 9.0;
                 painter.hline(at(start) + 4.0..=at(end) - 4.0, y, Stroke::new(4.0, tokens::COIN));
             }
+        } else if let Some(terrain) = terrain {
+            let corner = Pos2::new(left, ground.top() + TILE);
+            terrain.paint(&painter, corner, TILE, &vec![0; columns], |_| egui::Color32::WHITE);
         } else {
             super::course::ground(&painter, ground);
         }
@@ -1493,7 +1518,7 @@ impl SoundStudioState {
             if !playing {
                 self.play(player);
             }
-            player.seek(((pos.x - left) / (columns as f32 * STEP.x)).clamp(0.0, 1.0));
+            player.seek(((pos.x - left) / (columns as f32 * step.x)).clamp(0.0, 1.0));
         }
         response.on_hover_text("Click to listen from there");
     }

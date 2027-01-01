@@ -3,9 +3,10 @@
 //! read from the user's copy of it, but are never included.
 
 use anyhow::{Context, Result};
-use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, ColorImage, Mesh, Painter, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
 use image::RgbaImage;
 use image::imageops::{self, FilterType};
+use joobitz_formats::NsmbuPackage;
 use joobitz_formats::bntx::BntxFile;
 use joobitz_formats::sarc::SarcArchive;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,22 @@ const OWN_PLACES: Places =
     Places { coin: [510, 17, 180, 206], pipe: [737, 861, 206, 198], flag: [156, 857, 168, 206] };
 const GAME_PLACES: Places =
     Places { coin: [845, 793, 238, 280], pipe: [300, 511, 80, 80], flag: [1023, 686, 82, 101] };
+/// The tiles of the first course, in the game's folders.
+const TERRAIN: &str = "Unit/Pa1_1-1_1";
+/// Pixels of a tile there, and of how it is kept here.
+const TILE: u32 = 64;
+const SMALL_TILE: u32 = 48;
+/// Where the tiles are, in tiles. Four in a row fit together.
+const GRASS: [(u32, u32); 4] = [(19, 7), (20, 7), (21, 7), (22, 7)];
+const SAND: [(u32, u32); 4] = [(2, 7), (3, 7), (4, 7), (5, 7)];
+/// Those, then grass with a left and a right edge, then sand with a left edge, and with a right one.
+const TERRAIN_TILES: [(u32, u32); 18] = [
+    GRASS[0], GRASS[1], GRASS[2], GRASS[3],
+    SAND[0], SAND[1], SAND[2], SAND[3],
+    (0, 7), (6, 7),
+    (7, 7), (8, 7), (9, 7), (10, 7),
+    (26, 7), (27, 7), (28, 7), (29, 7),
+];
 /// Pixels per point of the icons on the timeline.
 const DETAIL: f32 = 2.0;
 /// Around those icons, in points.
@@ -49,6 +66,8 @@ pub struct Icons {
     pub pipe: Icon,
     pub flag: Icon,
     pub forms: Forms,
+    /// Only from the game, when the rest of its files are beside its menus.
+    pub terrain: Option<Terrain>,
     pub from_game: bool,
 }
 
@@ -95,8 +114,72 @@ impl Icons {
             pipe: Icon::cut(ctx, "pipe", pattern, places.pipe, 36.0),
             flag: Icon::cut(ctx, "flag", pattern, places.flag, 48.0),
             forms,
+            terrain: None,
             from_game,
         }
+    }
+}
+
+/// Tiles to build ground with.
+pub struct Terrain {
+    tiles: TextureHandle,
+}
+
+impl Terrain {
+    fn new(ctx: &egui::Context, tiles: &RgbaImage) -> Self {
+        // Side by side, smaller, each with its edge repeated around it so that its neighbor doesn't show.
+        let all = TERRAIN_TILES.len() as u32;
+        let mut row = RgbaImage::new(all * (SMALL_TILE + 2), SMALL_TILE + 2);
+        for (i, &(x, y)) in TERRAIN_TILES.iter().enumerate() {
+            let mut tile = imageops::crop_imm(tiles, x * TILE, y * TILE, TILE, TILE).to_image();
+            // What is see-through must not add its color to what is beside it.
+            for pixel in tile.pixels_mut() {
+                let alpha = u16::from(pixel[3]);
+                for channel in 0..3 {
+                    pixel[channel] = (u16::from(pixel[channel]) * alpha / 255) as u8;
+                }
+            }
+            let tile = imageops::resize(&tile, SMALL_TILE, SMALL_TILE, FilterType::Triangle);
+            for (to_x, to_y) in (0..SMALL_TILE + 2).flat_map(|x| (0..SMALL_TILE + 2).map(move |y| (x, y))) {
+                let from = |n: u32| n.saturating_sub(1).min(SMALL_TILE - 1);
+                row.put_pixel(i as u32 * (SMALL_TILE + 2) + to_x, to_y, *tile.get_pixel(from(to_x), from(to_y)));
+            }
+        }
+        let size = [row.width() as usize, row.height() as usize];
+        let image = ColorImage::from_rgba_premultiplied(size, row.as_raw());
+        Self { tiles: ctx.load_texture("terrain", image, TextureOptions::LINEAR) }
+    }
+
+    /// Paints columns of ground, each as many tiles high as `heights` says and grown over, on a
+    /// row of earth whose lower left corner is at `corner`. `tint` colors a column.
+    pub fn paint(&self, painter: &Painter, corner: Pos2, size: f32, heights: &[usize], tint: impl Fn(usize) -> Color32) {
+        let mut mesh = Mesh::with_texture(self.tiles.id());
+        let whole = TERRAIN_TILES.len() as f32 * (SMALL_TILE + 2) as f32;
+        for (column, &height) in heights.iter().enumerate() {
+            let beside = |other: Option<usize>| other.and_then(|i| heights.get(i)).map_or(0, |&h| h + 1);
+            let (left, right) = (beside(column.checked_sub(1)), beside(Some(column + 1)));
+            for row in 0..=height {
+                let (grass, along) = (row == height, column % 4);
+                // Each half has an edge if nothing is beside it.
+                let halves = [
+                    (row >= left, if grass { 8 } else { 10 + along }),
+                    (row >= right, if grass { 9 } else { 14 + along }),
+                ];
+                for (half, (open, edge)) in halves.into_iter().enumerate() {
+                    let tile = if open { edge } else { along + if grass { 0 } else { 4 } };
+                    let half = half as f32 * 0.5;
+                    let at = corner + Vec2::new(column as f32 + half, -(row as f32 + 1.0)) * size;
+                    let u = |part: f32| (tile as f32 * (SMALL_TILE + 2) as f32 + 1.0 + part * SMALL_TILE as f32) / whole;
+                    let v = |part: f32| (1.0 + part * SMALL_TILE as f32) / (SMALL_TILE + 2) as f32;
+                    mesh.add_rect_with_uv(
+                        Rect::from_min_size(at, Vec2::new(0.5, 1.0) * size),
+                        Rect::from_min_max(Pos2::new(u(half), v(0.0)), Pos2::new(u(half + 0.5), v(1.0))),
+                        tint(column),
+                    );
+                }
+            }
+        }
+        painter.add(mesh);
     }
 }
 
@@ -208,8 +291,24 @@ fn square(image: &RgbaImage) -> RgbaImage {
     out
 }
 
-fn read_icons(menus: &Path, ctx: &egui::Context) -> Result<Icons> {
-    let menus = read_archive(menus)?;
+/// The tiles of the first course, from the folder that `menus` is in.
+fn read_terrain(menus: &Path) -> Result<RgbaImage> {
+    let romfs = menus.parent().and_then(Path::parent).context("It isn't in the game's folders")?;
+    let file = romfs.join(TERRAIN).with_extension("szs");
+    anyhow::ensure!(file.is_file(), "There is no {}", file.display());
+    let package = NsmbuPackage::open_file(&file)?;
+    let textures = package.bfres.bntx.context("It has no textures")?;
+    let tiles = textures.textures.iter().find(|t| TERRAIN.ends_with(&t.name)).context("It has no tiles")?.decode_rgba8()?;
+    anyhow::ensure!(tiles.dimensions() == (32 * TILE, 8 * TILE), "Its tiles are laid out in another way");
+    let solid = GRASS.into_iter().chain(SAND).all(|(x, y)| {
+        imageops::crop_imm(&tiles, x * TILE, y * TILE, TILE, TILE).to_image().pixels().all(|pixel| pixel[3] > 250)
+    });
+    anyhow::ensure!(solid, "Its tiles are in other places");
+    Ok(tiles)
+}
+
+fn read_icons(path: &Path, ctx: &egui::Context) -> Result<Icons> {
+    let menus = read_archive(path)?;
     let pattern = read_pattern(&menus)?;
     let forms = match read_forms(&menus) {
         Ok(pictures) => Forms::new(ctx, |i| pictures[i].clone()),
@@ -218,7 +317,12 @@ fn read_icons(menus: &Path, ctx: &egui::Context) -> Result<Icons> {
             Forms::own(ctx)
         }
     };
-    Ok(Icons::new(ctx, &pattern, &GAME_PLACES, forms, true))
+    let mut icons = Icons::new(ctx, &pattern, &GAME_PLACES, forms, true);
+    match read_terrain(path) {
+        Ok(tiles) => icons.terrain = Some(Terrain::new(ctx, &tiles)),
+        Err(e) => eprintln!("No terrain: {e:#}"),
+    }
+    Ok(icons)
 }
 
 /// Reads the game's icons without holding up the window.

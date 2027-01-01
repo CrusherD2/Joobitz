@@ -118,6 +118,8 @@ pub struct RenderOptions<'a> {
     pub attach_head: bool,
     pub selected_model: usize,
     pub selected_shape: Option<usize>,
+    /// The model of the selected shape and bone: `selected_model` or the head on it.
+    pub selected_in: usize,
     /// Shapes that are left out, each with the model it is in.
     pub hidden_shapes: &'a HashSet<(usize, usize)>,
     pub selected_bone: Option<usize>,
@@ -727,6 +729,18 @@ impl ViewportRenderer {
 
         queue.write_buffer(&self.bones_buf, 0, bytemuck::cast_slice(&bone_palette));
 
+        // The head's own bones, where the body holds it.
+        let attached = paired_head.and_then(|(head, bone)| Some((bfres?.models.get(head)?, bone)));
+        let head_world: Vec<Mat4> = attached.map_or_else(Vec::new, |(head, bone)| {
+            let mount = world_bones.get(bone).copied().unwrap_or(Mat4::IDENTITY);
+            compute_rest_world_matrices(&head.skeleton).iter().map(|&world| mount * world).collect()
+        });
+        let selected_bone = opts.selected_bone.filter(|_| opts.selected_in == opts.selected_model);
+        let selected_shape = opts.selected_shape.filter(|_| opts.selected_in == opts.selected_model);
+        let in_head = paired_head.is_some_and(|(head, _)| opts.selected_in == head);
+        let selected_head_bone = opts.selected_bone.filter(|_| in_head);
+        let selected_head_shape = opts.selected_shape.filter(|_| in_head);
+
         let cam_u = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
             view_mat: view_mat.to_cols_array_2d(),
@@ -738,18 +752,28 @@ impl ViewportRenderer {
                 self.size.1 as f32,
             ],
             view_proj_inv: view_proj.inverse().to_cols_array_2d(),
-            weight_bone: model.map_or(NO_WEIGHT_BONE, |m| weight_bone(&m.skeleton, opts.selected_bone)),
+            weight_bone: model.map_or(NO_WEIGHT_BONE, |m| weight_bone(&m.skeleton, selected_bone)),
         };
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(&cam_u));
-        // The head has bones of its own, so all it can follow is the bone it is mounted on.
-        let mounted = paired_head.is_some_and(|(_, bone)| opts.selected_bone == Some(bone));
-        let head_weight = if mounted { [-1.0, -1.0, -1.0, 1.0] } else { NO_WEIGHT_BONE };
+        // The head has bones of its own. Of the body's, all it can follow is the one it is mounted on.
+        let mounted = paired_head.is_some_and(|(_, bone)| selected_bone == Some(bone));
+        let head_weight = match attached {
+            _ if mounted => [-1.0, -1.0, -1.0, 1.0],
+            Some((head, _)) => weight_bone(&head.skeleton, selected_head_bone),
+            None => NO_WEIGHT_BONE,
+        };
         let head_cam_u = CameraUniform { weight_bone: head_weight, ..cam_u };
         queue.write_buffer(&self.head_cam_buf, 0, bytemuck::bytes_of(&head_cam_u));
 
         let mut sticks = Vec::new();
         if opts.show_skeleton && let Some(m) = model {
-            sticks = skeleton_sticks(m, &world_bones, camera, opts);
+            sticks = skeleton_sticks(m, &world_bones, camera, opts, selected_bone);
+            if let Some((head, _)) = attached {
+                // Its first joint is at the same place as one of the body's. The selected one goes on top.
+                let own = skeleton_sticks(head, &head_world, camera, opts, selected_head_bone);
+                let place = if selected_head_bone.is_some() { sticks.len() } else { 0 };
+                sticks.splice(place..place, own);
+            }
         }
         let sticks_vb = (!sticks.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -800,7 +824,7 @@ impl ViewportRenderer {
                         &self.textures,
                         &self.white_tex,
                         &mat_anim_eval,
-                        opts.selected_shape,
+                        selected_shape,
                     );
                 let sampler = self
                     .samplers
@@ -845,8 +869,6 @@ impl ViewportRenderer {
                     .get(attach_bone)
                     .copied()
                     .unwrap_or(Mat4::IDENTITY);
-                let head_world_local = compute_rest_world_matrices(&hm.skeleton);
-                let head_world: Vec<Mat4> = head_world_local.iter().map(|&w| attach_mat * w).collect();
                 let h_pal = build_skinning_palette(&hm.skeleton, &head_world);
                 let mut h_palette = vec![attach_mat.to_cols_array_2d(); 256];
                 for (i, mat) in h_pal.iter().enumerate().take(256) {
@@ -881,7 +903,7 @@ impl ViewportRenderer {
                             &self.textures,
                             &self.white_tex,
                             &mat_anim_eval,
-                            None,
+                            selected_head_shape,
                         );
                     let sampler = self
                         .samplers
@@ -1308,11 +1330,17 @@ fn upload_rgba_tex(
 }
 
 /// The skeleton as sticks between joints, then the joints on top, nearest last.
-fn skeleton_sticks(model: &Model, world: &[Mat4], camera: &OrbitCamera, opts: &RenderOptions) -> Vec<Stick> {
+fn skeleton_sticks(
+    model: &Model,
+    world: &[Mat4],
+    camera: &OrbitCamera,
+    opts: &RenderOptions,
+    selected: Option<usize>,
+) -> Vec<Stick> {
     const BONE: [f32; 3] = [0.85, 0.85, 0.85];
     const SELECTED: [f32; 3] = [0.30, 0.55, 1.0];
     let px = opts.pixels_per_point.max(0.5);
-    let color = |i| if opts.selected_bone == Some(i) { SELECTED } else { BONE };
+    let color = |i| if selected == Some(i) { SELECTED } else { BONE };
     let stick = |a: Vec3, b: Vec3, radius: f32, color| Stick {
         a: a.to_array(),
         radius: radius * px,
@@ -1344,7 +1372,7 @@ fn skeleton_sticks(model: &Model, world: &[Mat4], camera: &OrbitCamera, opts: &R
                 sticks.push(stick(joint, tip, 0.75, color));
             }
         }
-        let radius = if opts.selected_bone == Some(i) { 4.5 } else { 3.0 };
+        let radius = if selected == Some(i) { 4.5 } else { 3.0 };
         sticks.push(stick(joint, joint, radius, color(i)));
     }
     sticks

@@ -114,6 +114,8 @@ pub struct JoobitzApp {
 
     // Selection & UI panels
     pub selected_target: InspectorTarget,
+    /// The model a selected shape, material or bone is in: the one shown, or the head on it.
+    pub target_model: usize,
     left_panel_open: bool,
     right_panel_open: bool,
     new_opt_key: String,
@@ -235,6 +237,7 @@ impl JoobitzApp {
             anim_fps: 60.0,
             last_frame_time: None,
             selected_target: InspectorTarget::None,
+            target_model: 0,
             hidden_shapes: HashSet::new(),
             eye_drag: None,
             left_panel_open: true,
@@ -350,6 +353,7 @@ impl JoobitzApp {
                 self.model_path = Some(path.to_path_buf());
                 self.matching_anim = matching_anim(path);
                 self.selected_model_idx = 0;
+                self.target_model = 0;
                 self.hidden_shapes.clear();
                 self.selected_target = InspectorTarget::None;
                 // Animations inside the previous model file are gone.
@@ -501,6 +505,7 @@ impl JoobitzApp {
         self.anim_playing = false;
         self.anim_frame = 0.0;
         self.selected_model_idx = 0;
+        self.target_model = 0;
         self.hidden_shapes.clear();
         self.selected_target = InspectorTarget::None;
         self.tex_preview_cache = None;
@@ -580,6 +585,11 @@ impl JoobitzApp {
         self.icon_set.from_game
     }
 
+    #[cfg(test)]
+    pub fn has_terrain(&self) -> bool {
+        self.icon_set.terrain.is_some()
+    }
+
     fn receive_game_art(&mut self) {
         let Some((menus, art)) = self.loading_art.as_ref().and_then(|loading| loading.try_recv().ok()) else {
             return;
@@ -598,6 +608,7 @@ impl JoobitzApp {
     #[cfg(test)]
     pub fn show_model(&mut self, model: usize) {
         self.selected_model_idx = model;
+        self.target_model = model;
         self.needs_gpu_model_upload = true;
         self.frame_model = true;
     }
@@ -885,7 +896,7 @@ impl JoobitzApp {
                 ui.checkbox(&mut self.show_skeleton, "Skeleton");
                 ui.add_enabled(self.show_skeleton, egui::Checkbox::new(&mut self.show_bone_axes, "Bone Axes"));
                 if ui.checkbox(&mut self.attach_head, "Attach Head").changed() {
-                    self.needs_gpu_model_upload = true;
+                    self.head_toggled();
                 }
                 ui.separator();
                 for (index, key) in VIEW_KEYS {
@@ -1117,6 +1128,10 @@ impl JoobitzApp {
                 ui.add(egui::Label::new(text).wrap());
             });
         }
+        if self.icon_set.from_game && self.icon_set.terrain.is_none() {
+            let why = "Sounds are drawn as plain blocks. To see them as ground, choose the\nLayout.pack in your romfs folder, with the game's Unit folder there too.";
+            ui.label(RichText::new(why).color(tokens::muted()));
+        }
         ui.add_enabled_ui(self.loading_art.is_none(), |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Choose Layout.pack...").clicked() {
@@ -1343,6 +1358,7 @@ impl JoobitzApp {
                             self.needs_gpu_model_upload = true;
                             self.frame_model = true;
                             self.selected_target = InspectorTarget::None;
+                            self.target_model = i;
                         }
                     }
                 });
@@ -1402,7 +1418,10 @@ impl JoobitzApp {
                 };
                 return (model.map_or("Models".into(), |m| m.name.clone()), note);
             }
-            WorkspaceTab::Materials => model.map(|m| m.materials.len()),
+            WorkspaceTab::Materials => model.map(|m| {
+                let head = self.attached_head().and_then(|head| bfres?.models.get(head));
+                m.materials.len() + head.map_or(0, |head| head.materials.len())
+            }),
             WorkspaceTab::Textures => bfres.and_then(|b| b.bntx.as_ref()).map(|b| b.textures.len()),
             WorkspaceTab::Animations => {
                 let own = bfres.map(|b| b.skeletal_anims.len() + b.material_anims.len() + b.bone_vis_anims.len());
@@ -1417,86 +1436,120 @@ impl JoobitzApp {
         (self.tab.name().into(), count.map_or(String::new(), |n| n.to_string()))
     }
 
+    /// The head that is shown on the body, if this model is one that has it.
+    fn attached_head(&self) -> Option<usize> {
+        let bfres = &self.model_pkg.as_ref().filter(|_| self.attach_head)?.bfres;
+        joobitz_render::find_paired_head_model(bfres, self.selected_model_idx).map(|(head, _)| head)
+    }
+
+    fn head_toggled(&mut self) {
+        self.needs_gpu_model_upload = true;
+        if self.selected_target.is_in_model() && self.target_model != self.selected_model_idx {
+            self.selected_target = InspectorTarget::None;
+        }
+    }
+
     fn show_list(&mut self, ui: &mut egui::Ui) {
         let mut target = None;
         let selected = self.selected_target.clone();
-        let mut row = |ui: &mut egui::Ui, row: Row, of: InspectorTarget| {
-            if (Row { selected: selected == of, ..row }).show(ui).clicked() {
-                target = Some(of);
+        let selected_in = self.target_model;
+        // What a row is about, and the model it belongs to.
+        let mut row = |ui: &mut egui::Ui, row: Row, (model, of): (usize, InspectorTarget)| {
+            let selected = selected == of && (selected_in == model || !of.is_in_model());
+            if (Row { selected, ..row }).show(ui).clicked() {
+                target = Some((model, of));
             }
         };
         let bfres = self.model_pkg.as_ref().map(|p| &p.bfres);
-        let model = bfres.and_then(|b| b.models.get(self.selected_model_idx));
+        // The model that is shown, and the head on it.
+        let models = [Some(self.selected_model_idx), self.attached_head()].into_iter().flatten();
+        let models: Vec<_> = models.filter_map(|index| Some((index, bfres?.models.get(index)?))).collect();
         match self.tab {
             WorkspaceTab::Model => {
-                let Some(model) = model else { return };
                 // How far the pointer went since the last frame, as a fast one skips rows.
                 let (pressed, held, path) = ui.input(|i| {
                     let (now, moved) = (i.pointer.interact_pos().unwrap_or_default().y, i.pointer.delta().y);
                     let path = egui::Rangef::new(now.min(now - moved), now.max(now - moved));
                     (i.pointer.primary_pressed(), i.pointer.primary_down(), path)
                 });
-                theme::group(ui, format!("Shapes ({})", model.shapes.len()), true, |ui| {
-                    for (i, shape) in model.shapes.iter().enumerate() {
-                        let note = format!("Skin count {}", shape.skin_count);
-                        let id = (self.selected_model_idx, i);
-                        let hidden = self.hidden_shapes.contains(&id);
-                        let line = Vec2::new(ui.available_width(), theme::CONTROL);
-                        let eye = ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            let name = format!("{} {}", if hidden { "Show" } else { "Hide" }, shape.name);
-                            let eye = theme::eye(ui, !hidden, &name);
-                            let of = InspectorTarget::Shape(i);
-                            row(ui, Row { name: &shape.name, note: &note, dim: hidden, ..Row::default() }, of);
-                            eye.on_hover_text("Show or hide it here. The file stays as it is.\nDrag over more eyes to change several.")
-                        });
-                        let eye = eye.inner;
-                        let hide = if pressed && eye.is_pointer_button_down_on() {
-                            self.eye_drag = Some(!hidden);
-                            !hidden
-                        } else {
-                            match self.eye_drag {
-                                Some(hide) if held && !pressed && path.intersects(eye.rect.y_range()) => hide,
-                                // With the keyboard.
-                                None if eye.clicked() => !hidden,
-                                _ => hidden,
-                            }
-                        };
-                        if hide != hidden {
-                            if hide {
-                                self.hidden_shapes.insert(id);
+                let shapes: usize = models.iter().map(|(_, m)| m.shapes.len()).sum();
+                theme::group(ui, format!("Shapes ({shapes})"), true, |ui| {
+                    for &(index, model) in &models {
+                        if index != self.selected_model_idx {
+                            head_heading(ui, &model.name);
+                        }
+                        for (i, shape) in model.shapes.iter().enumerate() {
+                            let note = format!("Skin count {}", shape.skin_count);
+                            let id = (index, i);
+                            let hidden = self.hidden_shapes.contains(&id);
+                            let line = Vec2::new(ui.available_width(), theme::CONTROL);
+                            let eye = ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let name = format!("{} {}", if hidden { "Show" } else { "Hide" }, shape.name);
+                                let eye = theme::eye(ui, !hidden, &name);
+                                let of = InspectorTarget::Shape(i);
+                                row(ui, Row { name: &shape.name, note: &note, dim: hidden, ..Row::default() }, (index, of));
+                                eye.on_hover_text("Show or hide it here. The file stays as it is.\nDrag over more eyes to change several.")
+                            });
+                            let eye = eye.inner;
+                            let hide = if pressed && eye.is_pointer_button_down_on() {
+                                self.eye_drag = Some(!hidden);
+                                !hidden
                             } else {
-                                self.hidden_shapes.remove(&id);
+                                match self.eye_drag {
+                                    Some(hide) if held && !pressed && path.intersects(eye.rect.y_range()) => hide,
+                                    // With the keyboard.
+                                    None if eye.clicked() => !hidden,
+                                    _ => hidden,
+                                }
+                            };
+                            if hide != hidden {
+                                if hide {
+                                    self.hidden_shapes.insert(id);
+                                } else {
+                                    self.hidden_shapes.remove(&id);
+                                }
+                                ui.ctx().request_repaint();
                             }
-                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+                let bones: usize = models.iter().map(|(_, m)| m.skeleton.bones.len()).sum();
+                theme::group(ui, format!("Bones ({bones})"), true, |ui| {
+                    for &(index, model) in &models {
+                        if index != self.selected_model_idx {
+                            head_heading(ui, &model.name);
+                        }
+                        let bones = &model.skeleton.bones;
+                        let mut depths: Vec<usize> = Vec::with_capacity(bones.len());
+                        for (i, bone) in bones.iter().enumerate() {
+                            // Parents come before their children.
+                            let depth = bone.parent.and_then(|p| depths.get(p)).map_or(0, |d| d + 1);
+                            depths.push(depth);
+                            let indent = 11.0 * depth.min(9) as f32;
+                            row(ui, Row { name: &bone.name, indent, ..Row::default() }, (index, InspectorTarget::Bone(i)));
                         }
                     }
                 });
                 if !held {
                     self.eye_drag = None;
                 }
-                let bones = &model.skeleton.bones;
-                theme::group(ui, format!("Bones ({})", bones.len()), true, |ui| {
-                    let mut depths: Vec<usize> = Vec::with_capacity(bones.len());
-                    for (i, bone) in bones.iter().enumerate() {
-                        // Parents come before their children.
-                        let depth = bone.parent.and_then(|p| depths.get(p)).map_or(0, |d| d + 1);
-                        depths.push(depth);
-                        let indent = 11.0 * depth.min(9) as f32;
-                        row(ui, Row { name: &bone.name, indent, ..Row::default() }, InspectorTarget::Bone(i));
-                    }
-                });
             }
             WorkspaceTab::Materials => {
-                for (i, material) in model.iter().flat_map(|m| m.materials.iter().enumerate()) {
-                    let note = match material.render_info_str("gsys_render_state_mode") {
-                        Some("mask") => "Cutout",
-                        Some("translucent") => "See-through",
-                        _ => "",
-                    };
-                    let thumb = material.texture_refs.first().and_then(|name| self.tex_thumbs.get(name));
-                    let image = Some(thumb.map(TextureHandle::id));
-                    row(ui, Row { name: &material.name, note, image, ..Row::default() }, InspectorTarget::Material(i));
+                for &(index, model) in &models {
+                    if index != self.selected_model_idx {
+                        head_heading(ui, &model.name);
+                    }
+                    for (i, material) in model.materials.iter().enumerate() {
+                        let note = match material.render_info_str("gsys_render_state_mode") {
+                            Some("mask") => "Cutout",
+                            Some("translucent") => "See-through",
+                            _ => "",
+                        };
+                        let thumb = material.texture_refs.first().and_then(|name| self.tex_thumbs.get(name));
+                        let image = Some(thumb.map(TextureHandle::id));
+                        row(ui, Row { name: &material.name, note, image, ..Row::default() }, (index, InspectorTarget::Material(i)));
+                    }
                 }
             }
             WorkspaceTab::Textures => {
@@ -1512,7 +1565,7 @@ impl JoobitzApp {
                     let note = format!("{} x {}", texture.width, texture.height);
                     let image = Some(self.tex_thumbs.get(&texture.name).map(TextureHandle::id));
                     let entry = Row { name: &texture.name, note: &note, image, ..Row::default() };
-                    row(ui, entry, InspectorTarget::Texture(i));
+                    row(ui, entry, (self.selected_model_idx, InspectorTarget::Texture(i)));
                 }
             }
             WorkspaceTab::Animations => {
@@ -1525,18 +1578,20 @@ impl JoobitzApp {
                     return;
                 };
                 for (i, shader) in bfsha.shader_models.iter().enumerate() {
-                    row(ui, Row { name: &shader.name, ..Row::default() }, InspectorTarget::BfshaModel(i));
+                    let of = (self.selected_model_idx, InspectorTarget::BfshaModel(i));
+                    row(ui, Row { name: &shader.name, ..Row::default() }, of);
                 }
             }
             WorkspaceTab::Sound => {}
         }
-        if let Some(target) = target {
+        if let Some((model, target)) = target {
             match target {
                 InspectorTarget::Bone(_) => self.show_skeleton = true,
                 InspectorTarget::Texture(_) => self.tex_preview_cache = None,
                 _ => {}
             }
             self.selected_target = target;
+            self.target_model = model;
             self.right_panel_open = true;
         }
     }
@@ -1648,7 +1703,7 @@ impl JoobitzApp {
     /// The name of what the properties panel shows, and what it is.
     fn target_title(&self) -> (String, &'static str) {
         let bfres = self.model_pkg.as_ref().map(|p| &p.bfres);
-        let model = bfres.and_then(|b| b.models.get(self.selected_model_idx));
+        let model = bfres.and_then(|b| b.models.get(self.target_model));
         let skeletal = match self.active_ska {
             Some((false, _)) => bfres,
             _ => self.anim_pkg.as_ref().map(|p| &p.bfres),
@@ -1691,7 +1746,7 @@ impl JoobitzApp {
             }
             InspectorTarget::Shape(si) => {
                 if let Some(ref mut pkg) = self.model_pkg {
-                    inspector::show_shape_inspector(ui, pkg, self.selected_model_idx, si, &mut act);
+                    inspector::show_shape_inspector(ui, pkg, self.target_model, si, &mut act);
                 }
             }
             InspectorTarget::Material(mi) => {
@@ -1699,7 +1754,7 @@ impl JoobitzApp {
                     inspector::show_material_inspector(
                         ui,
                         pkg,
-                        self.selected_model_idx,
+                        self.target_model,
                         mi,
                         &self.tex_thumbs,
                         &mut self.new_opt_key,
@@ -1710,7 +1765,9 @@ impl JoobitzApp {
             }
             InspectorTarget::Bone(bi) => {
                 if let Some(ref mut pkg) = self.model_pkg {
-                    inspector::show_bone_inspector(ui, pkg, self.selected_model_idx, bi, &mut act);
+                    // That works on the model that is shown, not on the head on it.
+                    let can_fix_skeleton = self.target_model == self.selected_model_idx;
+                    inspector::show_bone_inspector(ui, pkg, self.target_model, bi, can_fix_skeleton, &mut act);
                 }
             }
             InspectorTarget::Texture(ti) => {
@@ -1892,6 +1949,7 @@ impl JoobitzApp {
                 attach_head: self.attach_head,
                 selected_model: self.selected_model_idx,
                 selected_shape: sel_shape,
+                selected_in: self.target_model,
                 hidden_shapes: &self.hidden_shapes,
                 selected_bone: sel_bone,
                 active_skeletal_anim: active_ska,
@@ -2017,7 +2075,7 @@ impl JoobitzApp {
             if has_head {
                 let response = theme::toggle(ui, &mut self.attach_head, "Head");
                 if response.on_hover_text("Show the head that goes with this body").changed() {
-                    self.needs_gpu_model_upload = true;
+                    self.head_toggled();
                 }
             }
             if theme::button(ui, "Frame").on_hover_text("Fit the model in the view (F)").clicked() {
@@ -2415,7 +2473,7 @@ impl eframe::App for JoobitzApp {
         });
 
         if self.tab == WorkspaceTab::Sound {
-            self.sound_studio.show(ui, &mut self.audio_player);
+            self.sound_studio.show(ui, &mut self.audio_player, self.icon_set.terrain.as_ref());
         } else {
             let tile = theme::tile();
             let margin = |left, right, top, bottom| Margin { left, right, top, bottom };
@@ -2549,6 +2607,15 @@ fn config_path(name: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(home).join(".config").join("joobitz").join(name));
     }
     None
+}
+
+/// Above what belongs to the head, in the lists of a body.
+fn head_heading(ui: &mut egui::Ui, name: &str) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(format!("Head: {name}")).size(13.0).color(tokens::muted()));
+    });
 }
 
 /// Remembers the file the user chose for the game's icons.

@@ -24,6 +24,13 @@ pub enum InspectorTarget {
     BfshaModel(usize),
 }
 
+impl InspectorTarget {
+    /// Whether it is a part of one of the file's models.
+    pub fn is_in_model(&self) -> bool {
+        matches!(self, Self::Shape(_) | Self::Material(_) | Self::Bone(_))
+    }
+}
+
 pub struct InspectorActions {
     pub dirty: bool,
     pub reupload_model: bool,
@@ -378,6 +385,7 @@ pub fn show_bone_inspector(
     pkg: &mut NsmbuPackage,
     model_idx: usize,
     bone_idx: usize,
+    can_fix_skeleton: bool,
     act: &mut InspectorActions,
 ) {
     let Some(model) = pkg.bfres.models.get_mut(model_idx) else { return };
@@ -418,7 +426,7 @@ pub fn show_bone_inspector(
     text_row(ui, 1, "Rigid index", bone.rigid_matrix_index);
 
     ui.add_space(10.0);
-    if theme::button(ui, "Fix Skeleton Axes...").clicked() {
+    if can_fix_skeleton && theme::button(ui, "Fix Skeleton Axes...").clicked() {
         act.open_skeleton_fixer = true;
     }
 }

@@ -271,6 +271,19 @@ fn sounds_play_from_the_list() {
     ui.harness.get_by_label_contains("SE_VOC_MA_GAME_OVER SEQ").click();
     ui.wait_for("the sound to play", |app| app.audio_player.progress() > 0.05);
     ui.shot("playing");
+    if let Some(menus) = game_file(MENUS) {
+        ui.official_icons(menus);
+        assert!(ui.harness.state().has_terrain(), "the game's ground is beside its menus");
+        // It may have ended by now.
+        if !ui.harness.state().audio_player.is_playing() {
+            ui.press(Modifiers::NONE, Key::Space);
+        }
+        ui.wait_for("half of it to play", |app| app.audio_player.progress() > 0.4);
+        ui.shot("terrain");
+        if !ui.harness.state().audio_player.is_playing() {
+            ui.press(Modifiers::NONE, Key::Space);
+        }
+    }
     assert!(ui.harness.state().audio_player.is_playing());
     ui.press(Modifiers::NONE, Key::Space);
     assert!(!ui.harness.state().audio_player.is_playing());
@@ -336,6 +349,48 @@ fn eyes_hide_shapes() {
     ui.harness.state_mut().open_any_file(&model);
     ui.steps();
     assert!(hidden(&ui).is_empty(), "another file starts with all of them");
+}
+
+#[test]
+fn a_body_lists_its_head() {
+    use crate::panels::inspector::InspectorTarget;
+    let Some(model) = game_file(MARIO) else { return };
+    let mut ui = Ui::new("head");
+    ui.harness.state_mut().open_any_file(&model);
+    ui.steps();
+    let models = &ui.harness.state().model_pkg.as_ref().unwrap().bfres.models;
+    let head = models.iter().position(|m| m.name == "MH_model").unwrap();
+    let shapes: Vec<String> = models[head].shapes.iter().map(|s| s.name.clone()).collect();
+    let (bone, material) = (models[head].skeleton.bones[0].name.clone(), models[head].materials[0].name.clone());
+    let is_selected = |ui: &Ui, target: InspectorTarget| {
+        let app = ui.harness.state();
+        app.selected_target == target && app.target_model == head
+    };
+    assert!(ui.has("Head: MH_model"));
+    ui.shot("listed");
+    ui.harness.set_size(Vec2::new(1440.0, 1300.0));
+    ui.steps();
+
+    ui.click(&format!("{} Skin count 0", shapes[0]));
+    assert!(is_selected(&ui, InspectorTarget::Shape(0)));
+    ui.shot("shape");
+    ui.click(&format!("Hide {}", shapes[0]));
+    assert!(ui.harness.state().hidden_shapes.contains(&(head, 0)));
+    ui.shot("hidden");
+    ui.click(&bone);
+    assert!(is_selected(&ui, InspectorTarget::Bone(0)));
+    ui.shot("bone");
+
+    ui.click("Head");
+    assert!(!ui.has("Head: MH_model"));
+    assert_eq!(ui.harness.state().selected_target, InspectorTarget::None, "it is gone with the head");
+    ui.click("Head");
+    ui.press(Modifiers::NONE, Key::E);
+    ui.harness.get_all_by_label_contains(&material).last().unwrap().click();
+    ui.steps();
+    assert!(is_selected(&ui, InspectorTarget::Material(0)));
+    ui.shot("materials");
+    assert!(ui.has("All changes saved"));
 }
 
 /// Goes through the tabs with the E key, and through the settings.
