@@ -98,6 +98,7 @@ pub struct SoundStudioState {
     category: Option<Category>,
     categories: Vec<Category>,
     checked: HashSet<usize>,
+    check_drag: Option<CheckDrag>,
 
     selection: Option<Selection>,
     rows: Vec<WaveRow>,
@@ -129,6 +130,7 @@ impl Default for SoundStudioState {
             category: None,
             categories: Vec::new(),
             checked: HashSet::new(),
+            check_drag: None,
             selection: None,
             rows: Vec::new(),
             clip: None,
@@ -820,6 +822,13 @@ impl SoundStudioState {
         self.uses.is_some()
     }
 
+    #[cfg(test)]
+    pub fn checked(&self) -> Vec<usize> {
+        let mut checked: Vec<usize> = self.checked.iter().copied().collect();
+        checked.sort_unstable();
+        checked
+    }
+
     /// Sounds that are all made of one and the same wave.
     #[cfg(test)]
     pub fn sounds_sharing_a_wave(&self) -> Option<Vec<usize>> {
@@ -1122,17 +1131,35 @@ impl SoundStudioState {
 
         let mut clicked = None;
         let row_height = ui.spacing().interact_size.y;
+        let row_step = row_height + ui.spacing().item_spacing.y;
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let (pressed, held) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
         let list = egui::ScrollArea::vertical().id_salt("sound_list").auto_shrink(false);
-        list.max_height(ui.available_height() - FOOTER).show_rows(
+        let shown = list.max_height(ui.available_height() - FOOTER).show_rows(
             ui,
             row_height,
             listed.len(),
             |ui, range| {
-                for &i in &listed[range] {
+                if self.check_drag.is_some()
+                    && let Some(pos) = pointer
+                {
+                    let scroll = edge_scroll(ui.clip_rect(), pos.y, ui.input(|i| i.stable_dt).min(0.05));
+                    if scroll != 0.0 {
+                        ui.scroll_with_delta_animation(Vec2::Y * scroll, egui::style::ScrollAnimation::none());
+                        ui.ctx().request_repaint();
+                    }
+                }
+                for row in range {
+                    let i = listed[row];
                     let sound = &self.archive.as_ref().unwrap().sounds[i];
                     ui.horizontal(|ui| {
                         let mut checked = self.checked.contains(&i);
-                        if ui.checkbox(&mut checked, "").changed() {
+                        let box_response = ui.checkbox(&mut checked, "");
+                        if pressed && box_response.is_pointer_button_down_on() {
+                            self.check_drag =
+                                Some(CheckDrag { before: self.checked.clone(), start: row, check: !checked });
+                        } else if box_response.changed() && self.check_drag.is_none() {
+                            // With the keyboard.
                             if checked {
                                 self.checked.insert(i);
                             } else {
@@ -1147,6 +1174,30 @@ impl SoundStudioState {
                 }
             },
         );
+        if let Some(drag) = &self.check_drag {
+            if let Some(pos) = pointer
+                && !listed.is_empty()
+            {
+                let view = shown.inner_rect;
+                let y = pos.y.clamp(view.top(), view.bottom() - 1.0) - view.top() + shown.state.clamped_offset().y;
+                let end = ((y / row_step).max(0.0) as usize).min(listed.len() - 1);
+                let mut checked = drag.before.clone();
+                for i in &listed[drag.start.min(end)..=drag.start.max(end)] {
+                    if drag.check {
+                        checked.insert(*i);
+                    } else {
+                        checked.remove(i);
+                    }
+                }
+                if checked != self.checked {
+                    self.checked = checked;
+                    ctx.request_repaint();
+                }
+            }
+            if !held {
+                self.check_drag = None;
+            }
+        }
         let total = self.archive.as_ref().unwrap().sounds.len();
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1600,6 +1651,21 @@ impl SoundStudioState {
             self.select(Selection::Sound(i), None, self.auto_play, &ctx);
         }
     }
+}
+
+/// Checking or unchecking several sounds by dragging over their boxes.
+struct CheckDrag {
+    /// What was checked before, so that dragging back undoes it.
+    before: HashSet<usize>,
+    /// The row it started at.
+    start: usize,
+    check: bool,
+}
+
+/// How far a list moves in a frame while something is dragged past its edge.
+fn edge_scroll(view: egui::Rect, y: f32, seconds: f32) -> f32 {
+    let past = (view.top() - y).max(0.0) - (y - view.bottom()).max(0.0);
+    (past * 12.0).clamp(-1500.0, 1500.0) * seconds
 }
 
 /// Room below a list for its buttons.
