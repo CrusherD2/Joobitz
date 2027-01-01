@@ -54,8 +54,9 @@ pub fn has_flowers(model: &str) -> bool {
 }
 
 /// The animations that give `model`, and the head that goes with it, the look of `form`, each with
-/// the frame to show.
-pub fn looks<'a>(bfres: &'a BfresFile, model: &str, form: Form) -> Vec<(&'a MaterialAnim, f32)> {
+/// the frame to show. They also half close the eyes of the yellow toad with a flower. In the game
+/// the animation that blinks covers that up, so it is left out here.
+pub fn looks(bfres: &BfresFile, model: &str, form: Form) -> Vec<(MaterialAnim, f32)> {
     let Some((suit, hero)) = parts(model) else { return Vec::new() };
     let toad = hero == 'K';
     let color = if toad && form.yellow { 1 } else { 0 };
@@ -75,7 +76,11 @@ pub fn looks<'a>(bfres: &'a BfresFile, model: &str, form: Form) -> Vec<(&'a Mate
             let names = [format!("{owner}{part}_switch_ftp"), format!("{owner}{part}_model_switch_ftp")];
             bfres.material_anims.iter().find(|a| names.contains(&a.name))
         })
-        .map(|anim| (anim, frame as f32))
+        .map(|anim| {
+            let mut anim = anim.clone();
+            anim.entries.retain(|entry| !entry.material_name.contains("eye"));
+            (anim, frame as f32)
+        })
         .collect()
 }
 

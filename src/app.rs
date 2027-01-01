@@ -145,6 +145,8 @@ pub struct JoobitzApp {
     logo_tex: Option<TextureHandle>,
     icon_set: Icons,
     loading_art: Option<Receiver<(PathBuf, anyhow::Result<Icons>)>>,
+    /// Where the game's icons come from, when they are used.
+    layout_pack: Option<PathBuf>,
     coins: Coins,
     /// When the tab last changed, for its block to jump.
     tab_bumped: f64,
@@ -254,6 +256,7 @@ impl JoobitzApp {
             logo_tex,
             icon_set: Icons::own(&cc.egui_ctx),
             loading_art: None,
+            layout_pack: None,
             coins: Coins::default(),
             tab_bumped: f64::NEG_INFINITY,
             viewport_rect: Rect::NOTHING,
@@ -274,8 +277,7 @@ impl JoobitzApp {
             status: "Open a model, animation or sound file to start (Ctrl+O)".into(),
         };
 
-        let menus = load_config::<PathBuf>("game_menus.json").filter(|path| path.is_file());
-        if let Some(menus) = menus.or_else(|| app.recent_files.iter().find_map(|f| game_art::find_menus(f))) {
+        if let Some(menus) = load_config::<PathBuf>(LAYOUT_PACK).filter(|path| path.is_file()) {
             app.load_game_art(menus);
         }
         if let Some(path) = initial_file {
@@ -559,11 +561,6 @@ impl JoobitzApp {
         self.recent_files.insert(0, pb);
         self.recent_files.truncate(12);
         save_recent_files(&self.recent_files);
-        if !self.icon_set.from_game && self.loading_art.is_none() {
-            if let Some(menus) = game_art::find_menus(path) {
-                self.load_game_art(menus);
-            }
-        }
     }
 
     pub fn load_game_art(&mut self, menus: PathBuf) {
@@ -583,9 +580,18 @@ impl JoobitzApp {
         match art {
             Ok(art) => {
                 self.icon_set = art;
-                save_config("game_menus.json", &menus);
+                save_config(LAYOUT_PACK, &menus);
+                self.layout_pack = Some(menus);
             }
             Err(e) => self.status = format!("Couldn't use the game's icons: {e:#}"),
+        }
+    }
+
+    fn use_own_icons(&mut self) {
+        self.icon_set = Icons::own(&self.ctx);
+        self.layout_pack = None;
+        if let Some(path) = config_path(LAYOUT_PACK) {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -1085,15 +1091,28 @@ impl JoobitzApp {
     fn show_game_art(&mut self, ui: &mut egui::Ui) {
         ui.label(match (&self.loading_art, self.icon_set.from_game) {
             (Some(_), _) => "Reading them from your game files...",
-            (None, true) => "These are the game's, read from your files.",
+            (None, true) => "These are the game's, read from the file you chose:",
             (None, false) => "These come with Joobitz. If you have the game's files, you can use\nits icons instead: choose Layout.pack in the Pack folder of its romfs.",
         });
+        if let Some(path) = &self.layout_pack {
+            let path = path.display().to_string();
+            let text = RichText::new(&path).color(theme::tokens::muted());
+            ui.scope(|ui| {
+                ui.set_max_width(440.0);
+                ui.add(egui::Label::new(text).wrap());
+            });
+        }
         ui.add_enabled_ui(self.loading_art.is_none(), |ui| {
-            if ui.button("Choose Layout.pack...").clicked() {
-                if let Some(menus) = rfd::FileDialog::new().add_filter("Game menus", &["pack"]).pick_file() {
-                    self.load_game_art(menus);
+            ui.horizontal(|ui| {
+                if ui.button("Choose Layout.pack...").clicked() {
+                    if let Some(menus) = rfd::FileDialog::new().add_filter("Game menus", &["pack"]).pick_file() {
+                        self.load_game_art(menus);
+                    }
                 }
-            }
+                if self.icon_set.from_game && ui.button("Use Joobitz's Icons").clicked() {
+                    self.use_own_icons();
+                }
+            });
         });
     }
 
@@ -1807,6 +1826,7 @@ impl JoobitzApp {
                 let model = pkg.bfres.models.get(self.selected_model_idx).map_or("", |m| m.name.as_str());
                 forms::hero(&pkg.bfres).map_or_else(Vec::new, |_| forms::looks(&pkg.bfres, model, self.form))
             });
+            let looks: Vec<_> = looks.iter().map(|(anim, frame)| (anim, *frame)).collect();
             let ropts = RenderOptions {
                 looks: &looks,
                 shading: self.shading,
@@ -2475,6 +2495,9 @@ fn config_path(name: &str) -> Option<PathBuf> {
     }
     None
 }
+
+/// Remembers the file the user chose for the game's icons.
+const LAYOUT_PACK: &str = "layout_pack.json";
 
 fn load_config<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_str(&std::fs::read_to_string(config_path(name)?).ok()?).ok()
