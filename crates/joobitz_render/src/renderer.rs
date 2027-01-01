@@ -12,7 +12,7 @@ use joobitz_formats::bfres::{
     BfresFile, BoneVisAnim, Material, MaterialAnim, Model, ParamValue, SkeletalAnim, Skeleton, WrapMode,
 };
 use joobitz_formats::exchange::triangulate_lod;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wgpu::util::DeviceExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,8 @@ pub struct RenderOptions<'a> {
     pub attach_head: bool,
     pub selected_model: usize,
     pub selected_shape: Option<usize>,
+    /// Shapes that are left out, each with the model it is in.
+    pub hidden_shapes: &'a HashSet<(usize, usize)>,
     pub selected_bone: Option<usize>,
     pub active_skeletal_anim: Option<&'a SkeletalAnim>,
     /// Shown at one frame each, under `active_material_anim`.
@@ -763,6 +765,9 @@ impl ViewportRenderer {
 
         if let Some(m) = model {
             for shp in &self.shapes {
+                if opts.hidden_shapes.contains(&(opts.selected_model, shp.shape_index)) {
+                    continue;
+                }
                 // Respect BoneVisAnim (`FBVS`)
                 if let Some(bn) = m.skeleton.bones.get(shp.bone_index) {
                     if let Some(&vis) = bone_vis_map.get(&bn.name) {
@@ -850,6 +855,9 @@ impl ViewportRenderer {
                 queue.write_buffer(&self.head_bones_buf, 0, bytemuck::cast_slice(&h_palette));
 
                 for shp in &self.head_shapes {
+                    if opts.hidden_shapes.contains(&(head_idx, shp.shape_index)) {
+                        continue;
+                    }
                     let mat = hm.materials.get(shp.material_index);
                     if let Some(mt) = mat {
                         if !mt.visible {
