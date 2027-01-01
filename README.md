@@ -34,6 +34,7 @@ Studio is a native Windows app with a live 3D viewport and a tab each for models
 - Hear every sound in `Sound.bfsar` as the game plays it, see the waves it is made of and which other sounds use them, and export or replace each one
 - Bulk-export sounds (as heard, or their original waves) and bulk-replace waves from a folder. Drag over the checkboxes to check several at once. Waves are named after the sound that plays them, with `_wave1`, `_wave2` and so on when it has several
 - See a character in its other colors with the buttons below the model: blue or yellow toad, and fire or ice flower. Characters in the slot of Mario, Luigi or Toadette get a button for that one
+- Hide and show the shapes of a model with the eye beside each one. Drag over the eyes to change several
 - Bone weights view for the selected bone, and a field of view slider
 - Offers the animation file that goes with a model when both are in one folder
 - Viewport with an endless floor grid, a clickable axis gizmo, and a skeleton drawn in front of the model

@@ -383,6 +383,33 @@ pub fn icon_button(ui: &mut Ui, name: &str) -> (Response, Color32) {
     (response.on_hover_text(name), tokens::text())
 }
 
+/// An eye at the side of a row, crossed out when what the row is about is hidden.
+pub fn eye(ui: &mut Ui, open: bool, name: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(CONTROL), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, RADIUS, tokens::well());
+    }
+    if response.has_focus() {
+        painter.rect_stroke(rect, RADIUS, Stroke::new(2.0, tokens::COIN), StrokeKind::Inside);
+    }
+    let color = if open { tokens::text() } else { tokens::muted() };
+    let center = rect.center();
+    let lid = |side: f32| {
+        (0..=12).map(move |i| {
+            let along = i as f32 / 6.0 - 1.0;
+            center + Vec2::new(8.0 * along * side, 5.5 * (along * along - 1.0) * side)
+        })
+    };
+    painter.add(Shape::closed_line(lid(1.0).chain(lid(-1.0)).collect(), Stroke::new(1.6, color)));
+    painter.circle_filled(center, 2.6, color);
+    if !open {
+        painter.line_segment([center + Vec2::new(-7.0, 7.0), center + Vec2::new(7.0, -7.0)], Stroke::new(2.0, color));
+    }
+    response
+}
+
 /// A square button with a picture, blue while `on`.
 pub fn picture_button(ui: &mut Ui, on: bool, enabled: bool, picture: &TextureHandle, name: &str) -> Response {
     ui.add_enabled_ui(enabled, |ui| {
@@ -486,6 +513,8 @@ pub struct Row<'a> {
     pub note: &'a str,
     pub selected: bool,
     pub indent: f32,
+    /// Shown faintly, for something that is hidden.
+    pub dim: bool,
     pub image: Option<Option<egui::TextureId>>,
 }
 
@@ -507,6 +536,8 @@ impl Row<'_> {
         } else {
             (Color32::TRANSPARENT, tokens::text(), tokens::muted())
         };
+        let fade = if self.dim { 0.55 } else { 1.0 };
+        let (color, faint) = (color.gamma_multiply(fade), faint.gamma_multiply(fade));
         ui.painter().rect_filled(rect, RADIUS, fill);
         if response.has_focus() {
             ui.painter().rect_stroke(rect, RADIUS, Stroke::new(2.0, tokens::COIN), StrokeKind::Inside);

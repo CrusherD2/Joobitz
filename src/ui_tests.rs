@@ -296,6 +296,48 @@ fn sounds_play_from_the_list() {
     ui.wait_for("the other sound to open", |app| app.sound_studio.shows_sound(users[1]));
 }
 
+#[test]
+fn eyes_hide_shapes() {
+    let Some(model) = game_file(MARIO) else { return };
+    let mut ui = Ui::new("eyes");
+    ui.harness.state_mut().open_any_file(&model);
+    ui.steps();
+    let most = (0..).zip(&ui.harness.state().model_pkg.as_ref().unwrap().bfres.models).max_by_key(|(_, m)| m.shapes.len());
+    let (most, names) = most.map(|(i, m)| (i, m.shapes.iter().map(|s| s.name.clone()).collect::<Vec<_>>())).unwrap();
+    assert!(names.len() > 2);
+    ui.harness.state_mut().show_model(most);
+    ui.steps();
+    ui.shot("all");
+    let hidden = |ui: &Ui| {
+        let mut shapes: Vec<usize> = ui.harness.state().hidden_shapes.iter().map(|&(_, shape)| shape).collect();
+        shapes.sort_unstable();
+        shapes
+    };
+    let eyes: Vec<Pos2> =
+        names.iter().map(|n| ui.harness.get_by_label(&format!("Hide {n}")).rect().center()).collect();
+    ui.click_at(eyes[0].x, eyes[0].y);
+    assert_eq!(hidden(&ui), [0]);
+    ui.shot("first_hidden");
+    ui.click_at(eyes[0].x, eyes[0].y);
+    assert!(hidden(&ui).is_empty(), "shown again");
+    ui.click(&format!("Hide {}", names[1]));
+    assert_eq!(hidden(&ui), [1], "also pressed and let go at once");
+
+    let last = names.len() - 1;
+    ui.harness.drag_at(eyes[0]);
+    ui.steps();
+    ui.harness.hover_at(eyes[last]);
+    ui.steps();
+    ui.harness.drop_at(eyes[last]);
+    ui.steps();
+    assert_eq!(hidden(&ui), (0..=last).collect::<Vec<_>>(), "dragging hides all of them");
+    ui.shot("all_hidden");
+    assert!(ui.has("All changes saved"), "only in the viewport");
+    ui.harness.state_mut().open_any_file(&model);
+    ui.steps();
+    assert!(hidden(&ui).is_empty(), "another file starts with all of them");
+}
+
 /// Goes through the tabs with the E key, and through the settings.
 #[test]
 fn clicking_beside_the_model_deselects() {

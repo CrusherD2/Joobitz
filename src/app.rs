@@ -21,7 +21,7 @@ use joobitz_formats::bfsha::BfshaFile;
 use joobitz_formats::bntx::{BntxFile, BntxFormat, BntxTexture};
 use joobitz_formats::NsmbuPackage;
 use joobitz_render::{DEFAULT_FOV, OrbitCamera, RenderOptions, ShadingMode, ViewportRenderer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
@@ -143,6 +143,10 @@ pub struct JoobitzApp {
     tex_thumbs: HashMap<String, TextureHandle>,
     tex_thumbs_dirty: bool,
     logo_tex: Option<TextureHandle>,
+    /// Shapes left out of the viewport, each with its model. Not part of the file.
+    pub hidden_shapes: HashSet<(usize, usize)>,
+    /// Whether dragging over the eyes of the shapes hides them, while that goes on.
+    eye_drag: Option<bool>,
     icon_set: Icons,
     loading_art: Option<Receiver<(PathBuf, anyhow::Result<Icons>)>>,
     /// Where the game's icons come from, when they are used.
@@ -231,6 +235,8 @@ impl JoobitzApp {
             anim_fps: 60.0,
             last_frame_time: None,
             selected_target: InspectorTarget::None,
+            hidden_shapes: HashSet::new(),
+            eye_drag: None,
             left_panel_open: true,
             right_panel_open: true,
             new_opt_key: String::new(),
@@ -344,6 +350,7 @@ impl JoobitzApp {
                 self.model_path = Some(path.to_path_buf());
                 self.matching_anim = matching_anim(path);
                 self.selected_model_idx = 0;
+                self.hidden_shapes.clear();
                 self.selected_target = InspectorTarget::None;
                 // Animations inside the previous model file are gone.
                 for active in [&mut self.active_ska, &mut self.active_fmaa, &mut self.active_fbvs] {
@@ -494,6 +501,7 @@ impl JoobitzApp {
         self.anim_playing = false;
         self.anim_frame = 0.0;
         self.selected_model_idx = 0;
+        self.hidden_shapes.clear();
         self.selected_target = InspectorTarget::None;
         self.tex_preview_cache = None;
         self.tex_thumbs.clear();
@@ -585,6 +593,13 @@ impl JoobitzApp {
             }
             Err(e) => self.status = format!("Couldn't use the game's icons: {e:#}"),
         }
+    }
+
+    #[cfg(test)]
+    pub fn show_model(&mut self, model: usize) {
+        self.selected_model_idx = model;
+        self.needs_gpu_model_upload = true;
+        self.frame_model = true;
     }
 
     fn use_own_icons(&mut self) {
@@ -1415,12 +1430,51 @@ impl JoobitzApp {
         match self.tab {
             WorkspaceTab::Model => {
                 let Some(model) = model else { return };
+                // How far the pointer went since the last frame, as a fast one skips rows.
+                let (pressed, held, path) = ui.input(|i| {
+                    let (now, moved) = (i.pointer.interact_pos().unwrap_or_default().y, i.pointer.delta().y);
+                    let path = egui::Rangef::new(now.min(now - moved), now.max(now - moved));
+                    (i.pointer.primary_pressed(), i.pointer.primary_down(), path)
+                });
                 theme::group(ui, format!("Shapes ({})", model.shapes.len()), true, |ui| {
                     for (i, shape) in model.shapes.iter().enumerate() {
                         let note = format!("Skin count {}", shape.skin_count);
-                        row(ui, Row { name: &shape.name, note: &note, ..Row::default() }, InspectorTarget::Shape(i));
+                        let id = (self.selected_model_idx, i);
+                        let hidden = self.hidden_shapes.contains(&id);
+                        let line = Vec2::new(ui.available_width(), theme::CONTROL);
+                        let eye = ui.allocate_ui_with_layout(line, Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let name = format!("{} {}", if hidden { "Show" } else { "Hide" }, shape.name);
+                            let eye = theme::eye(ui, !hidden, &name);
+                            let of = InspectorTarget::Shape(i);
+                            row(ui, Row { name: &shape.name, note: &note, dim: hidden, ..Row::default() }, of);
+                            eye.on_hover_text("Show or hide it here. The file stays as it is.\nDrag over more eyes to change several.")
+                        });
+                        let eye = eye.inner;
+                        let hide = if pressed && eye.is_pointer_button_down_on() {
+                            self.eye_drag = Some(!hidden);
+                            !hidden
+                        } else {
+                            match self.eye_drag {
+                                Some(hide) if held && !pressed && path.intersects(eye.rect.y_range()) => hide,
+                                // With the keyboard.
+                                None if eye.clicked() => !hidden,
+                                _ => hidden,
+                            }
+                        };
+                        if hide != hidden {
+                            if hide {
+                                self.hidden_shapes.insert(id);
+                            } else {
+                                self.hidden_shapes.remove(&id);
+                            }
+                            ui.ctx().request_repaint();
+                        }
                     }
                 });
+                if !held {
+                    self.eye_drag = None;
+                }
                 let bones = &model.skeleton.bones;
                 theme::group(ui, format!("Bones ({})", bones.len()), true, |ui| {
                     let mut depths: Vec<usize> = Vec::with_capacity(bones.len());
@@ -1838,6 +1892,7 @@ impl JoobitzApp {
                 attach_head: self.attach_head,
                 selected_model: self.selected_model_idx,
                 selected_shape: sel_shape,
+                hidden_shapes: &self.hidden_shapes,
                 selected_bone: sel_bone,
                 active_skeletal_anim: active_ska,
                 active_material_anim: active_fmaa,
