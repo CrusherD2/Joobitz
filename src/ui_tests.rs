@@ -386,6 +386,13 @@ fn an_update_is_offered_and_waits_for_unsaved_changes() {
 fn colors_of_characters() {
     use crate::forms::{Flower, Form};
     let (Some(toads), Some(mario)) = (game_file(MODEL), game_file(MARIO)) else { return };
+    let package = joobitz_formats::NsmbuPackage::open_file(&toads).unwrap();
+    let yellow_ice = Form { yellow: true, flower: Some(Flower::Ice) };
+    let looks = crate::forms::looks(&package.bfres, "KB_model", yellow_ice);
+    let materials: Vec<&str> =
+        looks.iter().flat_map(|(anim, _)| &anim.entries).map(|entry| entry.material_name.as_str()).collect();
+    assert_eq!(materials, ["mat_player_body", "mat_player_hat"], "the eyes stay open");
+
     let mut ui = Ui::new("forms");
     ui.harness.state_mut().open_any_file(&toads);
     ui.shot("blue");
@@ -417,6 +424,13 @@ fn colors_of_characters() {
         ui.shot("yellow_ice_official");
         ui.harness.set_size(Vec2::new(960.0, 600.0));
         ui.shot("narrow_official");
+        ui.harness.set_size(Vec2::new(1440.0, 860.0));
+        ui.press(Modifiers::COMMAND, Key::Comma);
+        ui.shot("settings_official");
+        ui.click("Use Joobitz's Icons");
+        assert!(!ui.harness.state().has_game_art());
+        ui.shot("settings_own");
+        assert!(!ui.has("Use Joobitz's Icons"));
     }
 }
 
@@ -428,8 +442,6 @@ fn tabs_and_settings() {
     ui.harness.state_mut().open_any_file(&animations);
     ui.shot("own_icons");
     if let Some(menus) = game_file(MENUS) {
-        let sound = game_file(SOUND).unwrap();
-        assert_eq!(crate::game_art::find_menus(&sound).unwrap().canonicalize().unwrap(), menus.canonicalize().unwrap());
         let start = Instant::now();
         ui.official_icons(menus);
         eprintln!("game art read in {:?}", start.elapsed());

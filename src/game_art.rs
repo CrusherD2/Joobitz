@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 /// Where the game keeps its menus, in its romfs folder.
-const MENUS: &str = "Pack/Layout.pack";
 /// The game's pictures in the order of `Forms`: the menu each is in, and its name.
 const GAME_FORMS: [(&str, &str); 7] = [
     ("PaCharacterIcon_01", "CharaIconBKino_00"),
@@ -155,11 +154,6 @@ impl Icon {
 
 fn color_image(image: &RgbaImage) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw())
-}
-
-/// The menus of the game that `file` is part of.
-pub fn find_menus(file: &Path) -> Option<PathBuf> {
-    file.ancestors().skip(1).map(|folder| folder.join(MENUS)).find(|path| path.is_file())
 }
 
 fn read_archive(path: &Path) -> Result<SarcArchive> {
