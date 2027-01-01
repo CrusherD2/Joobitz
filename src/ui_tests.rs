@@ -201,6 +201,61 @@ fn material_inspector() {
 }
 
 #[test]
+fn dragging_checks_sounds() {
+    let Some(sound) = game_file(SOUND) else { return };
+    let mut ui = Ui::new("check");
+    ui.harness.state_mut().open_any_file(&sound);
+    ui.steps();
+    let mut boxes: Vec<Pos2> =
+        ui.harness.get_all_by_role(egui::accesskit::Role::CheckBox).map(|b| b.rect().center()).collect();
+    boxes.sort_by(|a, b| a.y.total_cmp(&b.y));
+    // The buttons above the list are in there too. The top box is for all sounds.
+    boxes.drain(..3);
+    let checked = |ui: &Ui| ui.harness.state().sound_studio.checked();
+    let move_to = |ui: &mut Ui, pos: Pos2| {
+        ui.harness.hover_at(pos);
+        ui.steps();
+    };
+
+    ui.click_at(boxes[1].x, boxes[1].y);
+    assert_eq!(checked(&ui), [1], "a click checks one");
+    ui.click_at(boxes[1].x, boxes[1].y);
+    assert!(checked(&ui).is_empty(), "and unchecks it");
+
+    ui.harness.drag_at(boxes[2]);
+    ui.steps();
+    assert_eq!(checked(&ui), [2]);
+    move_to(&mut ui, boxes[9]);
+    assert_eq!(checked(&ui), (2..=9).collect::<Vec<_>>(), "also the ones a fast drag skips");
+    move_to(&mut ui, boxes[6]);
+    ui.shot("dragged");
+    ui.harness.drop_at(boxes[6]);
+    ui.steps();
+    assert_eq!(checked(&ui), (2..=6).collect::<Vec<_>>(), "dragging back takes them off");
+    move_to(&mut ui, boxes[9]);
+    assert_eq!(checked(&ui).len(), 5, "nothing once let go");
+
+    ui.harness.drag_at(boxes[5]);
+    ui.steps();
+    move_to(&mut ui, boxes[3]);
+    ui.harness.drop_at(boxes[3]);
+    ui.steps();
+    assert_eq!(checked(&ui), [2, 6], "upward, unchecking");
+
+    let below = Pos2::new(boxes[0].x, 845.0);
+    ui.harness.drag_at(boxes[8]);
+    ui.steps();
+    ui.harness.hover_at(below);
+    ui.harness.run_steps(120);
+    ui.harness.drop_at(below);
+    ui.steps();
+    ui.shot("scrolled");
+    let all = checked(&ui);
+    assert!(all.len() > boxes.len() + 10, "scrolls past the end: {}", all.len());
+    assert_eq!(all[2..], (8..all.len() + 6).collect::<Vec<_>>()[..], "without gaps");
+}
+
+#[test]
 fn sounds_play_from_the_list() {
     let Some(sound) = game_file(SOUND) else { return };
     let mut ui = Ui::new("sound");
